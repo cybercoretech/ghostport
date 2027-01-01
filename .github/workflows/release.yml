@@ -75,11 +75,11 @@ jobs:
 
       - name: Build (native)
         if: ${{ !matrix.cross }}
-        run: cargo build --release --target ${{ matrix.target }} -p ghostport
+        run: cargo build --release --target ${{ matrix.target }} -p ghostport --features udp
 
       - name: Build (cross)
         if: matrix.cross
-        run: cross build --release --target ${{ matrix.target }} -p ghostport
+        run: cross build --release --target ${{ matrix.target }} -p ghostport --features udp
 
       - name: Package
         shell: bash

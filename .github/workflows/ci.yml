@@ -132,6 +132,25 @@ jobs:
           --all-targets
           --all-features
 
+  # The release builds macOS downloads too, and nothing else here would
+  # notice if the code stopped compiling there.
+  macos:
+    name: macOS build
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check what the release builds
+        run: cargo check -p ghostport --features udp --locked
+
   supply-chain:
     name: Supply-chain checks
     runs-on: ubuntu-latest
