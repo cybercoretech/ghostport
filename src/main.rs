@@ -69,12 +69,13 @@ enum Commands {
     },
 }
 
-fn expand_tilde(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("~/") {
+fn expand_tilde(path: impl AsRef<Path>) -> PathBuf {
+    let path = path.as_ref();
+    if let Ok(rest) = path.strip_prefix("~") {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
         return PathBuf::from(home).join(rest);
     }
-    PathBuf::from(path)
+    path.to_path_buf()
 }
 
 fn banner() {
@@ -206,7 +207,7 @@ fn print_fingerprints_for_check(cfg: &Config) {
         }
     }
 
-    let local_pub_path = keys::public_key_path(&cfg.private_key_path);
+    let local_pub_path = keys::public_key_path(&expand_tilde(&cfg.private_key_path));
     if let Ok(text) = std::fs::read_to_string(&local_pub_path) {
         if let Ok(local_key) = keys::decode_public_key(text.trim()) {
             println!(
@@ -348,7 +349,7 @@ async fn run_daemon(config_path: &Path, socket_path: PathBuf) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let private_key = match keys::load_private_key(&cfg.private_key_path) {
+    let private_key = match keys::load_private_key(&expand_tilde(&cfg.private_key_path)) {
         Ok(k) => k,
         Err(e) => {
             eprintln!("ghostport: {e}");
