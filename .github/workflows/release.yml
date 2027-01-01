@@ -54,7 +54,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          grep -rl --include=Cargo.toml --include=Cargo.lock 'github.com/cybercore-tech/' . \
+          # Newer tags have no old links, and grep exits 1 when it finds nothing.
+          { grep -rl --include=Cargo.toml --include=Cargo.lock 'github.com/cybercore-tech/' . || [ $? -eq 1 ]; } \
             | xargs -r sed -i.orig 's#github.com/cybercore-tech/#github.com/cybercoretech/#g'
           find . -name '*.orig' -delete
 
