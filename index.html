@@ -339,7 +339,7 @@
       <div class="gwin-bar">
         <div class="gwin-id">
           <svg class="gwin-mark" viewBox="0 0 40 40"><path d="M20 6C11 6 6 14 6 22v10l5-4 5 4 4-4 4 4 4-4 5 4V22c0-8-5-16-13-16Z" fill="#DCE9EF"/><ellipse cx="15" cy="21" rx="2.6" ry="3.8" fill="#0B1017"/><ellipse cx="25" cy="21" rx="2.6" ry="3.8" fill="#0B1017"/></svg>
-          <span class="gwin-label">~/.config/ghostport &mdash; keygen</span>
+          <span class="gwin-label">~/.config/ghostport &mdash; status</span>
         </div>
         <div class="gwin-live"><span class="gwin-dot"></span>live</div>
       </div>
@@ -347,11 +347,13 @@
         <pre><span class="tok-muted">$</span> <span class="tok-white">ghostport status --watch</span>
 
 <span class="tok-cyan">role:</span> server   <span class="tok-cyan">uptime:</span> 4h 12m 03s   <span class="tok-cyan">control:</span> <span class="tok-cyan">connected</span>
-  peer: 100.87.3.14:51902  (connected 3912s ago)
+  peer: laptop 100.87.3.14:51902  (connected 3912s ago)
+  peer: studio 100.87.3.21:40418  (connected 1207s ago)
 
 <span class="tok-dim">link           mode      active   total    bytes-fwd   bytes-back</span>
 homedb         <span class="tok-cyan">forward</span>        1        6      182.4 KB     641.2 KB
-laptop-dev     <span class="tok-violet">reverse</span>        1        2       94.7 KB      11.0 KB</pre>
+laptop-dev     <span class="tok-violet">reverse</span>        1        2       94.7 KB      11.0 KB
+studio-web     <span class="tok-violet">reverse</span>        1        3       58.3 KB       9.2 KB</pre>
       </div>
     </div>
   </div>
@@ -363,7 +365,7 @@ laptop-dev     <span class="tok-violet">reverse</span>        1        2       9
       <div class="feature-kicker">Architecture</div>
       <h2>Both directions, from<br>one binary.</h2>
       <p><strong>Forward</strong> links reach a service near the server from a port on your machine &mdash; the normal <code class="mono">ssh -L</code> case.</p>
-      <p><strong>Reverse</strong> links expose something on your machine through the server, even though your machine can't accept inbound connections at all. No public IP, no port-forwarding on your router.</p>
+      <p><strong>Reverse</strong> links expose something on your machine through the server, even though your machine can't accept inbound connections at all. No public IP, no port-forwarding on your router. Several machines can share their own reverse links through one server at the same time.</p>
       <p>Every link is declared once on each side &mdash; <code class="mono">ghostport check</code> validates internal consistency before anything starts.</p>
     </div>
     <div class="gwin feature-visual">
@@ -431,8 +433,8 @@ with the peer to catch a transcription error):
   <div class="wrap feature-grid">
     <div class="feature-copy">
       <div class="feature-kicker">NAT traversal</div>
-      <h2>One pinned control<br>connection.</h2>
-      <p>Reverse tunneling needs the server to trigger a new stream on demand &mdash; but it can't dial the client behind NAT. GhostPort keeps one small, auto-reconnecting <strong>control connection</strong> open (client &rarr; server) carrying only tiny <code class="mono">OpenStream</code> signals.</p>
+      <h2>One control connection<br>per client.</h2>
+      <p>Reverse tunneling needs the server to trigger a new stream on demand &mdash; but it can't dial the client behind NAT. Each client keeps one small, auto-reconnecting <strong>control connection</strong> open (client &rarr; server) carrying only tiny <code class="mono">OpenStream</code> signals.</p>
       <p>Every actual byte-stream still gets its own fresh, fully-encrypted tunnel &mdash; always dialed by the client, accepted by the server. The client only ever needs outbound connectivity.</p>
     </div>
     <div class="gwin feature-visual">
