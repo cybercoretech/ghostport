@@ -8,6 +8,7 @@ use ghostport_core::protocol::{ControlMessage, StreamHello};
 use ghostport_core::{client, framing, keys, noise, server, stats};
 use snowstorm::NoiseStream;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -18,9 +19,17 @@ const SOON: Duration = Duration::from_secs(5);
 /// Longer than the 45s either side waits on a silent control session.
 const PAST_DEADLINE: Duration = Duration::from_secs(55);
 
+/// An address nothing else will take before the test binds it. Ports come
+/// from below the range the system picks from for outgoing connections,
+/// and each is handed out once, since these tests run at the same time.
 fn free_addr() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().to_string()
+    static NEXT_PORT: AtomicU16 = AtomicU16::new(20000);
+    loop {
+        let addr = format!("127.0.0.1:{}", NEXT_PORT.fetch_add(1, Ordering::Relaxed));
+        if std::net::TcpListener::bind(&addr).is_ok() {
+            return addr;
+        }
+    }
 }
 
 fn scratch_socket_path() -> PathBuf {
