@@ -10,6 +10,7 @@ Wants=network-online.target
 Type=simple
 User=@USER@
 ExecStart="@BIN@" run "@CONFIG@"
+ExecReload="@BIN@" reload
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=10

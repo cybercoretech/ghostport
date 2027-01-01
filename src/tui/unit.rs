@@ -81,6 +81,7 @@ mod tests {
         assert!(unit.contains(
             "\nExecStart=\"/home/sam/bin/ghostport\" run \"/home/sam/my config.toml\"\n"
         ));
+        assert!(unit.contains("\nExecReload=\"/home/sam/bin/ghostport\" reload\n"));
         assert!(unit.contains("\nReadWritePaths=\"/home/sam/.local/state\"\n"));
     }
 

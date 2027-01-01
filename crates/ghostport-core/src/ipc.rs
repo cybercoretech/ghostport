@@ -27,35 +27,48 @@ pub fn default_socket_path() -> PathBuf {
 /// rest of the daemon — a broken status socket shouldn't take down
 /// actual port forwarding.
 pub async fn run_ipc_server(state: Arc<SharedState>, config: Arc<Config>, socket_path: PathBuf) {
+    serve_status(&socket_path, || state.snapshot(&config)).await;
+}
+
+/// Opens a Unix socket only this user can connect to. `None` (and
+/// logged) if that fails.
+pub(crate) fn bind_owner_only(socket_path: &Path) -> Option<UnixListener> {
     if let Some(parent) = socket_path.parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
             eprintln!("ghostport: ipc: failed to create {}: {e}", parent.display());
-            return;
+            return None;
         }
         let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
     }
     // A socket left behind by an unclean shutdown blocks bind() with
     // "address in use" even though nothing's listening — safe to remove
     // since we're about to replace it with a live one.
-    let _ = std::fs::remove_file(&socket_path);
+    let _ = std::fs::remove_file(socket_path);
 
-    let listener = match UnixListener::bind(&socket_path) {
+    let listener = match UnixListener::bind(socket_path) {
         Ok(l) => l,
         Err(e) => {
             eprintln!(
                 "ghostport: ipc: failed to bind {}: {e}",
                 socket_path.display()
             );
-            return;
+            return None;
         }
     };
-    if let Err(e) = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)) {
+    if let Err(e) = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600)) {
         eprintln!(
             "ghostport: ipc: failed to set permissions on {}: {e}",
             socket_path.display()
         );
     }
+    Some(listener)
+}
 
+/// [`run_ipc_server`], with the snapshot taken fresh for each query.
+pub(crate) async fn serve_status(socket_path: &Path, snapshot: impl Fn() -> StatusSnapshot) {
+    let Some(listener) = bind_owner_only(socket_path) else {
+        return;
+    };
     loop {
         let (mut conn, _) = match listener.accept().await {
             Ok(v) => v,
@@ -64,7 +77,7 @@ pub async fn run_ipc_server(state: Arc<SharedState>, config: Arc<Config>, socket
                 continue;
             }
         };
-        let snapshot = state.snapshot(&config);
+        let snapshot = snapshot();
         tokio::spawn(async move {
             let _ = respond(&mut conn, &snapshot).await;
         });

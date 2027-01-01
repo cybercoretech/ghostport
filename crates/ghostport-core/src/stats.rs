@@ -3,15 +3,14 @@
 //! `Mutex<Struct>` deliberately — `relay::relay` updates these on the
 //! hot path (every proxied connection), and a lock there would mean
 //! every stream contends with the IPC status query. The per-link map
-//! itself (`SharedState::links`) is built once at startup from the
-//! config and never mutated afterward, only the atomics inside each
-//! `LinkStats` are — so reading it needs no lock either.
+//! itself only changes when the config is reloaded; a stream looks its
+//! link up once, then keeps its own `Arc<LinkStats>`.
 
 use crate::config::{Config, Role};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Live per-link counters, updated on the hot path by [`crate::relay::relay`].
@@ -109,10 +108,7 @@ pub struct SharedState {
     started_at: u64,
     /// Live control-connection status.
     pub control: ControlStatus,
-    /// Per-link counters, keyed by link ID. Built once at startup from
-    /// config and never mutated afterward — only the atomics inside
-    /// each [`LinkStats`] change, so reading this map needs no lock.
-    pub links: HashMap<String, LinkStats>,
+    links: RwLock<HashMap<String, Arc<LinkStats>>>,
 }
 
 impl SharedState {
@@ -121,13 +117,29 @@ impl SharedState {
         let links = config
             .links
             .iter()
-            .map(|l| (l.id.clone(), LinkStats::default()))
+            .map(|l| (l.id.clone(), Arc::default()))
             .collect();
         Self {
             role: config.role,
             started_at: now_unix(),
             control: ControlStatus::default(),
-            links,
+            links: RwLock::new(links),
+        }
+    }
+
+    /// One link's counters. A link that was just removed still gets
+    /// some, for a stream that is about to be closed.
+    pub fn link(&self, id: &str) -> Arc<LinkStats> {
+        let links = self.links.read().expect("not poisoned");
+        links.get(id).cloned().unwrap_or_default()
+    }
+
+    /// Follows a reloaded config: links that remain keep their counters.
+    pub(crate) fn set_links(&self, config: &Config) {
+        let mut links = self.links.write().expect("not poisoned");
+        links.retain(|id, _| config.links.iter().any(|l| l.id == *id));
+        for link in &config.links {
+            links.entry(link.id.clone()).or_default();
         }
     }
 
@@ -136,6 +148,7 @@ impl SharedState {
     /// each link's mode (not stored in `LinkStats` itself) and the
     /// authoritative link ordering.
     pub fn snapshot(&self, config: &Config) -> StatusSnapshot {
+        let links = self.links.read().expect("not poisoned");
         let sessions = self.control.sessions.lock().expect("not poisoned").clone();
         let newest = sessions.last().cloned();
         let shown = newest
@@ -162,7 +175,7 @@ impl SharedState {
                 .links
                 .iter()
                 .filter_map(|l| {
-                    self.links
+                    links
                         .get(&l.id)
                         .map(|stats| stats.snapshot(&l.id, &format!("{:?}", l.mode).to_lowercase()))
                 })
@@ -276,7 +289,7 @@ mod tests {
     fn snapshot_reflects_updated_counters() {
         let cfg = sample_config();
         let state = SharedState::new(&cfg);
-        let stats = state.links.get("fwd").unwrap();
+        let stats = state.link("fwd");
         stats.active_streams.fetch_add(1, Relaxed);
         stats.total_streams.fetch_add(3, Relaxed);
         stats.bytes_forward.fetch_add(1024, Relaxed);

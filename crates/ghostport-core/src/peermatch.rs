@@ -17,7 +17,8 @@
 //! same way this does — a `u16` LE length prefix, then exactly that
 //! many raw bytes — before ever touching `HandshakeState`.
 
-use crate::noise;
+use crate::config::PeerConfig;
+use crate::{keys, noise};
 use std::collections::HashSet;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -31,6 +32,21 @@ pub struct ResolvedPeer {
     pub public_key: Vec<u8>,
     /// Link IDs this peer is allowed to open a data-channel stream on.
     pub links: HashSet<String>,
+}
+
+/// Resolves every configured peer, or says which one has a bad key.
+pub fn resolve_peers(peers: &[PeerConfig]) -> Result<Vec<ResolvedPeer>, String> {
+    peers
+        .iter()
+        .map(|peer| {
+            Ok(ResolvedPeer {
+                name: peer.name.clone(),
+                public_key: keys::decode_public_key(&peer.public_key)
+                    .map_err(|e| format!("peer \"{}\": {e}", peer.name))?,
+                links: peer.links.iter().cloned().collect(),
+            })
+        })
+        .collect()
 }
 
 /// Why [`match_peer`] failed.

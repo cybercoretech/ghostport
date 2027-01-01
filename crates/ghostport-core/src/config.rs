@@ -57,7 +57,7 @@ pub enum Transport {
 /// can be pinned at once; each is independently restricted to its own
 /// subset of `links` rather than trusted for everything the server
 /// defines.
-#[derive(Debug, Deserialize, Serialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct PeerConfig {
     /// Human label, shown in status/logs/the TUI — not part of the
     /// cryptographic identity, just how this peer is referred to.
@@ -71,7 +71,7 @@ pub struct PeerConfig {
 
 /// One forwarded port, in one direction ([`LinkMode`]). A link needs a
 /// matching entry with the same `id` on both peers' configs.
-#[derive(Debug, Deserialize, Serialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct LinkConfig {
     /// Identifies this link across both sides of the pair and in the
     /// `StreamHello` message that names which link a data tunnel is

@@ -70,12 +70,14 @@ What GhostPort's design actually defends against, and what it doesn't
   fingerprint for exactly this reason — verify it against the peer
   out-of-band (voice call, chat) before trusting a config, the same
   ritual as an SSH host key.
-- **Peer revocation while running, and per-peer rate limiting.** A
-  server can pin several peers (`peers` in its config), each restricted
-  to its own `links` — but removing a peer only takes effect on the
-  next restart (no live revocation), and Phase 1's connection-flood
-  limiter (`crates/ghostport-core/src/ratelimit.rs`) is shared across
-  all peers on that server, not tracked separately per identity.
+- **Per-peer rate limiting.** A server can pin several peers (`peers`
+  in its config), each restricted to its own `links`, but the
+  connection-flood limiter (`crates/ghostport-core/src/ratelimit.rs`)
+  is shared across all of them, not tracked separately per identity.
+- **A removed peer, until you reload.** Editing the config file does
+  nothing by itself. `ghostport reload` (v0.3.0 and later) cuts a removed
+  peer's connections at once; check that it reports the change. A server
+  with UDP links refuses to reload peer changes and needs a restart.
 
 ### `ghostport-udp` (optional `udp` feature)
 
@@ -123,7 +125,7 @@ session table forever.
 
 One server, one or more independently-pinned clients, each restricted
 to its own subset of links. Still not a general multi-tenant system:
-there's no live peer revocation and no per-peer rate-limit isolation
+there's no per-peer rate-limit isolation
 (Phase 1's limiter is shared across every peer on a server). This model works for "a handful of
 machines/people you personally trust and administer," not for
 onboarding untrusted or self-service users — if you're evaluating this

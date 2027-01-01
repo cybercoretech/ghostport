@@ -51,6 +51,24 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for CountReads<'_, T> {
     }
 }
 
+/// Counts one open stream for as long as it exists, so a relay that is
+/// dropped partway (its link was removed) is counted as closed too.
+struct OpenStream<'a>(&'a LinkStats);
+
+impl<'a> OpenStream<'a> {
+    fn new(stats: &'a LinkStats) -> Self {
+        stats.active_streams.fetch_add(1, Relaxed);
+        stats.total_streams.fetch_add(1, Relaxed);
+        Self(stats)
+    }
+}
+
+impl Drop for OpenStream<'_> {
+    fn drop(&mut self) {
+        self.0.active_streams.fetch_sub(1, Relaxed);
+    }
+}
+
 /// Copies bytes both directions between `a` and `b` until either side
 /// closes, updating `stats` as it goes. Logs the closure (via
 /// [`theme`]) once the relay ends.
@@ -59,8 +77,7 @@ where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    stats.active_streams.fetch_add(1, Relaxed);
-    stats.total_streams.fetch_add(1, Relaxed);
+    let open = OpenStream::new(stats);
 
     let mut a = CountReads {
         inner: a,
@@ -72,7 +89,7 @@ where
     };
     let result = tokio::io::copy_bidirectional(&mut a, &mut b).await;
 
-    stats.active_streams.fetch_sub(1, Relaxed);
+    drop(open);
     match result {
         Ok((a_to_b, b_to_a)) => {
             println!(
@@ -87,6 +104,27 @@ where
                 theme::err(&format!("stream ended with an error: {e}"))
             );
         }
+    }
+}
+
+/// [`relay`], ended early if `no_longer_allowed` finishes first.
+pub(crate) async fn relay_while_allowed<A, B>(
+    link_id: &str,
+    stats: &LinkStats,
+    a: A,
+    b: B,
+    no_longer_allowed: impl std::future::Future<Output = ()>,
+) where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    tokio::select! {
+        () = relay(link_id, stats, a, b) => {}
+        () = no_longer_allowed => println!(
+            "ghostport: [{}] {}",
+            theme::accent(link_id),
+            theme::warn("stream closed: its link or peer was changed or removed")
+        ),
     }
 }
 

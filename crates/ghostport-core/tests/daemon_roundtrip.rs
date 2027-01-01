@@ -206,19 +206,22 @@ async fn forward_and_reverse_links_round_trip_end_to_end() {
     // Stats should reflect that round trip: the "fwd" link on both
     // sides saw exactly one stream, with real bytes moved.
     assert_eq!(
-        server_state.links["fwd"]
+        server_state
+            .link("fwd")
             .total_streams
             .load(std::sync::atomic::Ordering::Relaxed),
         1
     );
     assert!(
-        server_state.links["fwd"]
+        server_state
+            .link("fwd")
             .bytes_forward
             .load(std::sync::atomic::Ordering::Relaxed)
             > 0
     );
     assert_eq!(
-        client_state.links["fwd"]
+        client_state
+            .link("fwd")
             .total_streams
             .load(std::sync::atomic::Ordering::Relaxed),
         1
@@ -529,7 +532,8 @@ async fn peer_is_rejected_from_a_link_outside_its_own_allowlist() {
     .await;
     assert_eq!(echoed, b"hello-from-peer-a");
     assert_eq!(
-        server_state.links["link-a"]
+        server_state
+            .link("link-a")
             .total_streams
             .load(std::sync::atomic::Ordering::Relaxed),
         1
@@ -572,7 +576,8 @@ async fn peer_is_rejected_from_a_link_outside_its_own_allowlist() {
         "peer A must not get a working relay for link-b, which it's not authorized for"
     );
     assert_eq!(
-        server_state.links["link-b"]
+        server_state
+            .link("link-b")
             .total_streams
             .load(std::sync::atomic::Ordering::Relaxed),
         0,
@@ -736,7 +741,8 @@ async fn an_authenticated_peer_is_not_throttled_by_its_own_streams() {
         assert_eq!(echoed, payload.as_bytes(), "stream {index} of {streams}");
     }
     assert_eq!(
-        server_state.links["api"]
+        server_state
+            .link("api")
             .total_streams
             .load(std::sync::atomic::Ordering::Relaxed),
         streams as u64

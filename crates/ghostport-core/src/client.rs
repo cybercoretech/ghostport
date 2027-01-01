@@ -5,7 +5,8 @@
 //! that fulfill a `reverse`-mode link (dialed in response to the
 //! server's `OpenStream` signal, not accepted directly).
 
-use crate::config::{Config, LinkMode, Transport};
+use crate::config::{Config, LinkConfig, LinkMode};
+use crate::live::{Listeners, Live};
 use crate::protocol::{ControlMessage, StreamHello, CONTROL_IDLE_TIMEOUT};
 use crate::stats::SharedState;
 use crate::{framing, ipc, noise, relay, theme};
@@ -52,56 +53,45 @@ pub struct Context {
 /// listener for each configured forward link, and the persistent
 /// control-channel reconnect loop. Runs until the process exits.
 pub async fn run(ctx: Context) -> std::io::Result<()> {
+    run_with(ctx, None).await
+}
+
+/// [`run`], also applying link changes from the config file at
+/// `config_path` whenever [`crate::reload::request`] asks for it.
+pub async fn run_reloadable(ctx: Context, config_path: PathBuf) -> std::io::Result<()> {
+    run_with(ctx, Some(config_path)).await
+}
+
+async fn run_with(ctx: Context, config_path: Option<PathBuf>) -> std::io::Result<()> {
     let ctx = Arc::new(ctx);
+    let live = Live::new(ctx.config.clone(), Arc::default());
 
-    tokio::spawn(ipc::run_ipc_server(
-        ctx.state.clone(),
-        ctx.config.clone(),
-        ctx.socket_path.clone(),
-    ));
+    let (ipc_ctx, ipc_live) = (ctx.clone(), live.clone());
+    tokio::spawn(async move {
+        let snapshot = || ipc_ctx.state.snapshot(&ipc_live.now().config);
+        ipc::serve_status(&ipc_ctx.socket_path, snapshot).await;
+    });
 
-    for link in &ctx.config.links {
-        if link.transport != Transport::Tcp {
-            // Not this loop's concern — a UDP-transport link is handled
-            // entirely by whatever plugin crate wires in UDP support
-            // (see `ghostport-udp`), over its own shared UDP channel.
-            continue;
-        }
-        if link.mode == LinkMode::Forward {
-            let listen_addr = link
-                .listen
-                .clone()
-                .expect("validated: forward link on client requires listen");
-            tokio::spawn(run_forward_listener(
-                ctx.clone(),
-                link.id.clone(),
-                listen_addr,
-            ));
-        }
+    let (serve_ctx, serve_live) = (ctx.clone(), live.clone());
+    let serve = move |link_id, listener| {
+        let (ctx, live) = (serve_ctx.clone(), serve_live.clone());
+        tokio::spawn(run_forward_listener(ctx, live, link_id, listener))
+    };
+    let listeners = Listeners::start(live.clone(), ctx.state.clone(), serve).await;
+    if let Some(config_path) = config_path {
+        tokio::spawn(listeners.follow(config_path, ctx.socket_path.clone()));
     }
 
-    run_control_loop(ctx).await;
+    run_control_loop(ctx, live).await;
     Ok(())
 }
 
-async fn run_forward_listener(ctx: Arc<Context>, link_id: String, listen_addr: String) {
-    let listener = match TcpListener::bind(&listen_addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!(
-                "ghostport: [{}] {}",
-                theme::accent(&link_id),
-                theme::err(&format!("failed to bind {listen_addr}: {e}"))
-            );
-            return;
-        }
-    };
-    println!(
-        "ghostport: [{}] {}",
-        theme::accent(&link_id),
-        theme::ok(&format!("listening on {listen_addr} (forward)"))
-    );
-
+async fn run_forward_listener(
+    ctx: Arc<Context>,
+    live: Arc<Live>,
+    link_id: String,
+    listener: Arc<TcpListener>,
+) {
     loop {
         let (local_conn, peer_addr) = match listener.accept().await {
             Ok(v) => v,
@@ -114,13 +104,15 @@ async fn run_forward_listener(ctx: Arc<Context>, link_id: String, listen_addr: S
                 continue;
             }
         };
-        let ctx = ctx.clone();
-        let link_id = link_id.clone();
+        let Some(link) = live.now().link(&link_id).cloned() else {
+            continue;
+        };
+        let (ctx, live) = (ctx.clone(), live.clone());
         tokio::spawn(async move {
-            if let Err(e) = dial_data_tunnel_and_relay(&ctx, &link_id, None, local_conn).await {
+            if let Err(e) = dial_data_tunnel_and_relay(&ctx, &live, &link, None, local_conn).await {
                 eprintln!(
                     "ghostport: [{}] {}",
-                    theme::accent(&link_id),
+                    theme::accent(&link.id),
                     theme::err(&format!("{peer_addr}: {e}"))
                 );
             }
@@ -135,7 +127,8 @@ async fn run_forward_listener(ctx: Arc<Context>, link_id: String, listen_addr: S
 /// `OpenStream` signal).
 async fn dial_data_tunnel_and_relay(
     ctx: &Context,
-    link_id: &str,
+    live: &Live,
+    link: &LinkConfig,
     stream_id: Option<u64>,
     local_conn: TcpStream,
 ) -> std::io::Result<()> {
@@ -170,17 +163,14 @@ async fn dial_data_tunnel_and_relay(
     framing::send_json(
         &mut tunnel,
         &StreamHello {
-            link_id: link_id.to_string(),
+            link_id: link.id.clone(),
             stream_id,
         },
     )
     .await?;
-    let stats = ctx
-        .state
-        .links
-        .get(link_id)
-        .expect("state's link map is built from this same config");
-    relay::relay(link_id, stats, tunnel, local_conn).await;
+    let stats = ctx.state.link(&link.id);
+    let no_longer_allowed = live.until_not(|now| now.link(&link.id) == Some(link));
+    relay::relay_while_allowed(&link.id, &stats, tunnel, local_conn, no_longer_allowed).await;
     Ok(())
 }
 
@@ -191,7 +181,7 @@ async fn dial_data_tunnel_and_relay(
 /// unpredictable consumer WiFi), and detects a dead connection: if
 /// nothing arrives for [`CONTROL_IDLE_TIMEOUT`], the session is dropped
 /// and dialed again.
-async fn run_control_loop(ctx: Arc<Context>) {
+async fn run_control_loop(ctx: Arc<Context>, live: Arc<Live>) {
     let server_control_addr = ctx
         .config
         .server_control_addr
@@ -213,7 +203,7 @@ async fn run_control_loop(ctx: Arc<Context>) {
                     .control
                     .set_connected(server_control_addr.clone(), None);
                 backoff = Duration::from_secs(1);
-                run_control_session(&ctx, &mut noise_stream).await;
+                run_control_session(&ctx, &live, &mut noise_stream).await;
                 ctx.state.control.set_disconnected();
                 println!(
                     "ghostport: {}",
@@ -256,7 +246,11 @@ async fn connect_control(ctx: &Context, addr: &str) -> std::io::Result<NoiseStre
 /// [`CONTROL_IDLE_TIMEOUT`]. Reading and writing are separate loops
 /// because `recv_json` can't be safely cancelled partway through a
 /// message, which a single `select!` over both would do.
-async fn run_control_session(ctx: &Arc<Context>, noise_stream: &mut NoiseStream<TcpStream>) {
+async fn run_control_session(
+    ctx: &Arc<Context>,
+    live: &Arc<Live>,
+    noise_stream: &mut NoiseStream<TcpStream>,
+) {
     let (mut read_half, mut write_half) = tokio::io::split(noise_stream);
     let (ping_tx, mut ping_rx) = mpsc::channel::<()>(1);
     let read = async {
@@ -273,13 +267,15 @@ async fn run_control_session(ctx: &Arc<Context>, noise_stream: &mut NoiseStream<
                     let _ = ping_tx.try_send(());
                 }
                 ControlMessage::OpenStream { link_id, stream_id } => {
-                    if !link_expects_reverse(&ctx.config, &link_id) {
+                    let now = live.now();
+                    let link = now.link(&link_id).filter(|l| l.mode == LinkMode::Reverse);
+                    let Some(link) = link.cloned() else {
                         eprintln!("ghostport: {}", theme::warn(&format!("received OpenStream for unknown/non-reverse link \"{link_id}\", ignoring")));
                         continue;
-                    }
-                    let ctx = ctx.clone();
+                    };
+                    let (ctx, live) = (ctx.clone(), live.clone());
                     tokio::spawn(async move {
-                        handle_open_stream(ctx, link_id, stream_id).await;
+                        handle_open_stream(&ctx, &live, &link, stream_id).await;
                     });
                 }
             }
@@ -306,21 +302,11 @@ async fn run_control_session(ctx: &Arc<Context>, noise_stream: &mut NoiseStream<
     }
 }
 
-fn link_expects_reverse(config: &Config, link_id: &str) -> bool {
-    config
-        .links
-        .iter()
-        .any(|l| l.id == link_id && l.mode == LinkMode::Reverse)
-}
-
-async fn handle_open_stream(ctx: Arc<Context>, link_id: String, stream_id: u64) {
-    let Some(link) = ctx.config.links.iter().find(|l| l.id == link_id) else {
-        return;
-    };
+async fn handle_open_stream(ctx: &Context, live: &Live, link: &LinkConfig, stream_id: u64) {
     let Some(target) = link.target.clone() else {
         eprintln!(
             "ghostport: [{}] {}",
-            theme::accent(&link_id),
+            theme::accent(&link.id),
             theme::err(&format!(
                 "reverse link has no target configured, can't fulfill stream {stream_id}"
             ))
@@ -332,16 +318,16 @@ async fn handle_open_stream(ctx: Arc<Context>, link_id: String, stream_id: u64) 
         Err(e) => {
             eprintln!(
                 "ghostport: [{}] {}",
-                theme::accent(&link_id),
+                theme::accent(&link.id),
                 theme::err(&format!("failed to connect to target {target}: {e}"))
             );
             return;
         }
     };
-    if let Err(e) = dial_data_tunnel_and_relay(&ctx, &link_id, Some(stream_id), local_conn).await {
+    if let Err(e) = dial_data_tunnel_and_relay(ctx, live, link, Some(stream_id), local_conn).await {
         eprintln!(
             "ghostport: [{}] {}",
-            theme::accent(&link_id),
+            theme::accent(&link.id),
             theme::err(&format!("stream {stream_id}: {e}"))
         );
     }
