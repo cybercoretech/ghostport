@@ -235,6 +235,53 @@
   .foot-links a:hover { color: var(--ghost); }
   .foot-family { font-family: 'JetBrains Mono', monospace; font-size: 10.5px; letter-spacing: .07em; color: #4c5c6e; text-transform: uppercase; }
 
+  /* ---------- effects: each plays once, and only if motion is welcome ---------- */
+  html { scrollbar-color: var(--line-strong) var(--void); }
+  .diagram .line .tag { top: -44px; }
+  .trip, .reply { position: absolute; inset: 0; pointer-events: none; opacity: 0; }
+  .trip svg { position: absolute; left: -10px; top: -10px; width: 20px; height: 20px; color: var(--ghost); }
+  .reply::before { content: ""; position: absolute; left: -4px; top: -4px; width: 8px; height: 8px; border-radius: 2px; background: var(--lavender); }
+  .replay {
+    display: inline-flex; align-items: center; min-height: 24px; margin: -4px -6px; padding: 0 8px;
+    border: 1px solid transparent; border-radius: var(--radius-sm); background: none; cursor: pointer;
+    font: 500 11px 'JetBrains Mono', monospace; letter-spacing: .08em; text-transform: uppercase; color: var(--muted);
+  }
+  .replay:hover { color: var(--ghost); border-color: var(--line-strong); }
+  .replay:focus-visible, .copy-btn:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+  .replay[hidden] { display: none; }
+  .copy-btn { position: relative; }
+  .copy-btn svg { transition: opacity .18s cubic-bezier(.2,0,0,1), transform .18s cubic-bezier(.2,0,0,1); }
+  .copy-btn .done { position: absolute; opacity: 0; transform: scale(.7); }
+  .copy-btn.copied .done { opacity: 1; transform: none; }
+  .copy-btn.copied svg:not(.done) { opacity: 0; transform: scale(.7); }
+
+  @keyframes gp-type { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0); } }
+  @keyframes gp-show { from { opacity: 0; } to { opacity: 1; } }
+  @keyframes gp-pair { from { color: var(--muted); } to { color: var(--cyan); } }
+  @keyframes gp-hop { 40% { transform: translateY(-3px) rotate(-5deg); } 75% { transform: translateY(1px) rotate(2deg); } }
+  @keyframes gp-there { 0% { opacity: 0; transform: none; } 12%, 88% { opacity: 1; } 100% { opacity: 0; transform: translateX(100%); } }
+  @keyframes gp-back { 0% { opacity: 0; transform: translateX(100%); } 12%, 88% { opacity: 1; } 100% { opacity: 0; transform: none; } }
+
+  @media screen and (prefers-reduced-motion: no-preference) {
+    .type { display: inline-block; }
+    .hero .type { animation: gp-type .9s steps(24) .25s both; }
+    .hero .out { animation: gp-show .3s ease-out 1.25s both; }
+    .brand:hover img { animation: gp-hop .45s cubic-bezier(.2,0,0,1); }
+
+    .fx [data-fx]:not(.play) :is(.type, .out) { opacity: 0; }
+    .fx [data-fx]:not(.play) .pair { color: var(--muted); }
+    .play .pair { animation: gp-pair .2s ease-out calc(var(--i) * 70ms) both; }
+    .play .type { animation: gp-type .6s steps(16) both; }
+    .play .out { animation: gp-show .2s ease-out .7s both; }
+    .play .out.prompt { animation-delay: 1.1s; }
+    .play .second.type { animation-delay: 1.3s; }
+    .play .second.out { animation-delay: 2s; }
+    .play .trip { animation: gp-there 1.1s cubic-bezier(.45,0,.2,1) .1s; }
+    .play .reply { animation: gp-back .6s cubic-bezier(.45,0,.2,1) 1.4s; }
+    .play .trip.data { animation-delay: 2.1s; }
+    .play .trip.data svg { color: var(--cyan); }
+  }
+
   @media (max-width: 860px) {
     .hero-grid, .feature-grid, .feature-grid.rev { grid-template-columns: 1fr; gap: 30px; }
     .feature-grid.rev .feature-copy, .feature-grid.rev .feature-visual { order: initial; }
@@ -345,8 +392,8 @@
         <div class="gwin-live"><span class="gwin-dot"></span>live</div>
       </div>
       <div class="gwin-body">
-        <pre><span class="tok-muted">$</span> <span class="tok-white">ghostport status --watch</span>
-
+        <pre><span class="tok-muted">$</span> <span class="tok-white type">ghostport status --watch</span>
+<span class="out">
 <span class="tok-cyan">role:</span> server   <span class="tok-cyan">uptime:</span> 4h 12m 03s   <span class="tok-cyan">control:</span> <span class="tok-cyan">connected</span>
   peer: laptop 100.87.3.14:51902  (connected 3912s ago)
   peer: studio 100.87.3.21:40418  (connected 1207s ago)
@@ -354,7 +401,7 @@
 <span class="tok-dim">link           mode      active   total    bytes-fwd   bytes-back</span>
 homedb         <span class="tok-cyan">forward</span>        1        6      182.4 KB     641.2 KB
 laptop-dev     <span class="tok-violet">reverse</span>        1        2       94.7 KB      11.0 KB
-studio-web     <span class="tok-violet">reverse</span>        1        3       58.3 KB       9.2 KB</pre>
+studio-web     <span class="tok-violet">reverse</span>        1        3       58.3 KB       9.2 KB</span></pre>
       </div>
     </div>
   </div>
@@ -425,7 +472,7 @@ Give this public key to the peer, for their config's
 
 Fingerprint (read this aloud / compare side-by-side
 with the peer to catch a transcription error):
-  <span class="tok-cyan">3a:9f:41:c2:7e:08:b5:d1:64:f3:2c:90:ae:17:5b:c4</span></pre>
+  <span class="tok-cyan" data-fx><span class="pair" style="--i:0">3a</span>:<span class="pair" style="--i:1">9f</span>:<span class="pair" style="--i:2">41</span>:<span class="pair" style="--i:3">c2</span>:<span class="pair" style="--i:4">7e</span>:<span class="pair" style="--i:5">08</span>:<span class="pair" style="--i:6">b5</span>:<span class="pair" style="--i:7">d1</span>:<span class="pair" style="--i:8">64</span>:<span class="pair" style="--i:9">f3</span>:<span class="pair" style="--i:10">2c</span>:<span class="pair" style="--i:11">90</span>:<span class="pair" style="--i:12">ae</span>:<span class="pair" style="--i:13">17</span>:<span class="pair" style="--i:14">5b</span>:<span class="pair" style="--i:15">c4</span></span></pre>
       </div>
     </div>
   </div>
@@ -445,12 +492,12 @@ with the peer to catch a transcription error):
           <svg class="gwin-mark" viewBox="0 0 40 40"><path d="M20 6C11 6 6 14 6 22v10l5-4 5 4 4-4 4 4 4-4 5 4V22c0-8-5-16-13-16Z" fill="#DCE9EF"/><ellipse cx="15" cy="21" rx="2.6" ry="3.8" fill="#0B1017"/><ellipse cx="25" cy="21" rx="2.6" ry="3.8" fill="#0B1017"/></svg>
           <span class="gwin-label">topology</span>
         </div>
-        <div class="gwin-live"><span class="gwin-dot"></span>diagram</div>
+        <div class="gwin-live"><span class="gwin-dot"></span>diagram <button class="replay" type="button" hidden>Replay</button></div>
       </div>
       <div class="gwin-body">
-        <div class="diagram">
+        <div class="diagram" id="trip" data-fx>
           <div class="node"><div class="dot c"></div><div class="lbl">client<br><span class="tok-dim">behind NAT</span></div></div>
-          <div class="line"><span class="pill mute tag">control</span></div>
+          <div class="line"><span class="pill mute tag">control</span><span class="trip" aria-hidden="true"><svg viewBox="0 0 40 40"><path d="M20 6C11 6 6 14 6 22v10l5-4 5 4 4-4 4 4 4-4 5 4V22c0-8-5-16-13-16Z" fill="currentColor"/><ellipse cx="15" cy="21" rx="2.6" ry="3.8" fill="#0B1017"/><ellipse cx="25" cy="21" rx="2.6" ry="3.8" fill="#0B1017"/></svg></span><span class="reply" aria-hidden="true"></span><span class="trip data" aria-hidden="true"><svg viewBox="0 0 40 40"><path d="M20 6C11 6 6 14 6 22v10l5-4 5 4 4-4 4 4 4-4 5 4V22c0-8-5-16-13-16Z" fill="currentColor"/><ellipse cx="15" cy="21" rx="2.6" ry="3.8" fill="#0B1017"/><ellipse cx="25" cy="21" rx="2.6" ry="3.8" fill="#0B1017"/></svg></span></div>
           <div class="node"><div class="dot s"></div><div class="lbl">server<br><span class="tok-dim">stable addr</span></div></div>
         </div>
         <p style="font-family:'JetBrains Mono',monospace;font-size:11.5px;color:var(--muted);text-align:center;margin-top:4px;">dialed by client &middot; accepted by server &middot; always</p>
@@ -508,11 +555,11 @@ phone   c7:12:8e&hellip;  homedb
         <div class="gwin-live"><span class="gwin-dot"></span>live</div>
       </div>
       <div class="gwin-body">
-        <pre><span class="tok-muted">$</span> <span class="tok-white">ghostport reload</span>
-ghostport: <span class="tok-cyan">reloaded: added link "photos"</span>
+        <pre data-fx><span class="tok-muted">$</span> <span class="tok-white type">ghostport reload</span>
+<span class="out">ghostport: <span class="tok-cyan">reloaded: added link "photos"</span></span>
 
-<span class="tok-muted">$</span> <span class="tok-white">ghostport reload</span>
-ghostport: <span class="tok-cyan">reloaded: removed peer "tv"</span></pre>
+<span class="tok-muted out prompt">$</span> <span class="tok-white type second">ghostport reload</span>
+<span class="out second">ghostport: <span class="tok-cyan">reloaded: removed peer "tv"</span></span></pre>
       </div>
     </div>
   </div>
@@ -575,6 +622,7 @@ ghostport: <span class="tok-cyan">reloaded: removed peer "tv"</span></pre>
         <code id="gp-cmd" class="mono">curl -fsSL https://raw.githubusercontent.com/cybercoretech/ghostport/main/install.sh | sh</code>
         <button class="copy-btn" onclick="gpCopy(this)" aria-label="Copy command">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+          <svg class="done" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>
         </button>
       </div>
     </div>
@@ -621,5 +669,24 @@ ghostport: <span class="tok-cyan">reloaded: removed peer "tv"</span></pre>
   try {
     if (/Mac OS X|Macintosh/.test(navigator.userAgent)) gpSetOs('macos');
   } catch (e) {}
+
+  // Effects start when they come into view. Without this, everything is simply shown.
+  if ('IntersectionObserver' in window && matchMedia('(prefers-reduced-motion: no-preference)').matches) {
+    const seen = new IntersectionObserver((entries) => entries.forEach((e) => {
+      if (!e.isIntersecting) return;
+      e.target.classList.add('play');
+      seen.unobserve(e.target);
+    }), { threshold: .6 });
+    document.documentElement.classList.add('fx');
+    document.querySelectorAll('[data-fx]').forEach((el) => seen.observe(el));
+    const replay = document.querySelector('.replay');
+    replay.hidden = false;
+    replay.addEventListener('click', () => {
+      const trip = document.getElementById('trip');
+      trip.classList.remove('play');
+      void trip.offsetWidth; // restart the animation
+      trip.classList.add('play');
+    });
+  }
 </script>
   <script type="module" src="https://cybercoretech.github.io/kit/contact.js"></script>
