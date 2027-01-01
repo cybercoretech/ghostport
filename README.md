@@ -291,7 +291,7 @@ commit:
 git config core.hooksPath .githooks
 ```
 
-120 tests across the workspace (`ghostport-core` + all three plugin
+Tests cover the whole workspace (`ghostport-core` and all three plugin
 crates). `ghostport-core`'s own suite: per-module unit tests for config
 validation (every (role, mode)
 ⇄ required-field combination, duplicate ids, bad addresses, TOML
