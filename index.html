@@ -460,7 +460,7 @@ with the peer to catch a transcription error):
     <div class="feature-copy">
       <div class="feature-kicker">Management</div>
       <h2>A TUI that's actually<br>a console.</h2>
-      <p>Four tabs: live <strong>Status</strong> with per-link throughput estimates, a full link editor with <strong>templates</strong> (SSH, Postgres, Redis, dev server&hellip;), <strong>Service</strong> control (start/stop/enable/install unit), and recent <strong>Logs</strong>.</p>
+      <p>Four tabs: live <strong>Status</strong> with per-link throughput estimates, a full link editor with <strong>templates</strong> (SSH, Postgres, Redis, dev server&hellip;), <strong>Service</strong> control (start, stop, enable, install, recent logs), and <strong>Peers</strong> to choose which machines may connect and which links they can use.</p>
       <p>Every edit is validated before it's ever written &mdash; the same <code class="mono">Config::validate()</code> the daemon itself runs.</p>
     </div>
     <div class="gwin feature-visual">
@@ -472,14 +472,14 @@ with the peer to catch a transcription error):
         <div class="gwin-live"><span class="gwin-dot"></span>live</div>
       </div>
       <div class="gwin-body">
-        <pre><span class="tok-cyan">[1] Status</span>  <span class="tok-dim">[2] Links   [3] Service   [4] Logs</span>
+        <pre><span class="tok-dim">1 Status  2 Links  3 Service</span>  <span class="tok-cyan">4 Peers</span>
 
-<span class="tok-dim">name        fingerprint              links</span>
-laptop      3a:9f:41:c2:7e:08&hellip;    homedb, laptop-dev
-phone       c7:12:8e:44:9a:01&hellip;    homedb
+<span class="tok-dim">name    key        links</span>
+laptop  3a:9f:41&hellip;  homedb, laptop-dev
+phone   c7:12:8e&hellip;  homedb
 
-<span class="tok-dim">──────────────────────────────────────</span>
-<span class="tok-muted">r</span> refresh   <span class="tok-muted">a</span> add   <span class="tok-muted">e</span> edit   <span class="tok-muted">s</span> save</pre>
+<span class="tok-dim">─────────────────────────────────────</span>
+<span class="tok-muted">a</span> add   <span class="tok-muted">e</span> edit   <span class="tok-muted">d</span> remove   <span class="tok-muted">s</span> save</pre>
       </div>
     </div>
   </div>
