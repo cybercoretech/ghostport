@@ -155,6 +155,7 @@ fn handle_normal(
                     }
                 }
                 KeyCode::Char('s') => app.save_config(),
+                KeyCode::Char('r') => apply_saved_config(app, runtime),
                 _ => {}
             },
             Tab::Service => match code {
@@ -192,11 +193,20 @@ fn handle_normal(
                     }
                 }
                 KeyCode::Char('s') => app.save_config(),
+                KeyCode::Char('r') => apply_saved_config(app, runtime),
                 _ => {}
             },
         },
     }
     Ok(())
+}
+
+/// Asks the running daemon to reload the saved config.
+fn apply_saved_config(app: &mut App, runtime: &tokio::runtime::Runtime) {
+    if app.ready_to_apply() {
+        let result = runtime.block_on(ghostport_core::reload::request(&app.socket_path));
+        app.show_reload_result(result);
+    }
 }
 
 fn handle_choose_template(app: &mut App, code: KeyCode) -> io::Result<()> {

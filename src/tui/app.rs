@@ -8,10 +8,10 @@
 //! `sudo systemctl` invocation convention as WraithFlow's `--admin`
 //! flags).
 //!
-//! Editing here never affects an already-running daemon (no live
-//! reload) — it prepares the config file for the *next* start, which is
-//! why the Service tab lives next to the Links tab: the natural
-//! workflow is edit -> save -> restart.
+//! Editing here never affects an already-running daemon by itself. The
+//! workflow is edit -> save (`s`) -> apply (`r`), which asks the daemon
+//! to reload the saved file. Settings outside links and peers still
+//! need a restart from the Service tab.
 
 use crate::tui::templates;
 use ghostport_core::config::{Config, LinkConfig, LinkMode, PeerConfig, Role, Transport};
@@ -419,7 +419,7 @@ impl App {
             .unwrap_or(0);
         self.pending_default_address = None;
         let verb = if was_editing { "updated" } else { "added" };
-        self.message = Some(format!("{verb} \"{id}\" (unsaved — press s to write, or the daemon won't see it until restart)"));
+        self.message = Some(format!("{verb} \"{id}\" (unsaved — press s to write)"));
     }
 
     pub fn cancel_link_wizard(&mut self) {
@@ -448,7 +448,10 @@ impl App {
         match self.config.save(&self.config_path) {
             Ok(()) => {
                 self.dirty = false;
-                self.message = Some(format!("saved {}", self.config_path.display()));
+                self.message = Some(format!(
+                    "saved {} — press r to apply it now",
+                    self.config_path.display()
+                ));
             }
             Err(errors) => {
                 self.message = Some(format!(
@@ -458,6 +461,22 @@ impl App {
                 ));
             }
         }
+    }
+
+    /// Whether the saved file holds everything shown here, so applying it
+    /// does what it looks like. Says what to do first if not.
+    pub fn ready_to_apply(&mut self) -> bool {
+        if self.dirty {
+            self.message = Some("save first (s), then apply".to_string());
+        }
+        !self.dirty
+    }
+
+    pub fn show_reload_result(&mut self, result: Result<String, String>) {
+        self.message = Some(match result {
+            Ok(done) => format!("applied: {done}"),
+            Err(e) => format!("nothing was changed: {e}"),
+        });
     }
 
     // --- Peers tab ---
@@ -642,7 +661,7 @@ impl App {
             .unwrap_or(0);
         let verb = if was_editing { "updated" } else { "added" };
         self.message = Some(format!(
-            "{verb} peer \"{name}\" (unsaved — press s to write, or the daemon won't see it until restart)"
+            "{verb} peer \"{name}\" (unsaved — press s to write)"
         ));
     }
 
@@ -947,6 +966,23 @@ mod tests {
         let reloaded = Config::load(&path).unwrap();
         assert_eq!(reloaded.links.len(), 1);
         assert_eq!(reloaded.links[0].target.as_deref(), Some("127.0.0.1:3000"));
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn unsaved_changes_are_not_applied() {
+        let path = scratch_config_path("apply");
+        write_sample_config(&path);
+        let mut app = App::new(path.clone(), PathBuf::from("/tmp/nonexistent.sock")).unwrap();
+        assert!(app.ready_to_apply());
+
+        app.dirty = true;
+        assert!(!app.ready_to_apply());
+        assert!(app.message.as_deref().unwrap().contains("save first"));
+
+        app.save_config();
+        assert!(app.message.as_deref().unwrap().contains("press r"));
+        assert!(app.ready_to_apply());
         std::fs::remove_file(&path).ok();
     }
 

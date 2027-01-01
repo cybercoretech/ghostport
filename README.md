@@ -81,6 +81,7 @@ client only ever needs outbound connectivity, never inbound.
 ghostport keygen --out ~/.config/ghostport/identity.key   # generates identity.key (0600) + identity.key.pub
 ghostport check ~/.config/ghostport/config.toml            # validate a config without starting anything
 ghostport run ~/.config/ghostport/config.toml               # start the daemon
+ghostport reload                                            # apply an edited config to the running daemon
 ghostport status                                            # one-shot live status from a running daemon
 ghostport status --watch                                    # re-query and reprint every second
 ghostport status --json                                     # machine-readable, for scripting
@@ -177,6 +178,23 @@ directory it actually writes to, an empty `CapabilityBoundingSet`,
 `systemd-analyze security ghostport.service` scores 4.8 ("OK") on this
 unit.
 
+### Changing links without a restart
+
+Edit the config file, then run `ghostport reload` (or press `r` in the
+TUI after saving). It reports what changed.
+
+- Links and peers that didn't change keep their open connections.
+- A link that was changed or removed closes its connections at once. So
+  does a peer that was removed or lost access to a link.
+- If anything can't be applied (the file has a problem, or a port is
+  taken), nothing changes and it says why.
+- Everything else in the file still needs a restart: the role, keys,
+  server addresses, and anything about UDP links.
+
+Each side reloads its own file, so a new link needs a reload on both.
+`systemctl reload ghostport` works too, if you installed the unit from
+v0.3.0 or later.
+
 ## 📊 Status IPC
 
 A running daemon exposes live state over a Unix socket
@@ -217,9 +235,9 @@ sufficient.
   add/edit/remove is held in memory until you save (`s`), which runs the
   same `Config::validate()` the daemon itself uses before writing
   anything — an invalid edit is refused with the specific reasons, never
-  silently written. **No live reload**: saving prepares the config for
-  the *daemon's next start* — the natural workflow is edit → save →
-  restart (Service tab).
+  silently written. Saving doesn't touch the running daemon. Press
+  `r` afterward to apply the saved file (see "Changing links without a
+  restart").
 - **Service** — a real selectable menu (`j`/`k`, `enter`), not a wall of
   single-letter keys: Start, Stop, Restart, Enable at boot, Disable at
   boot, Install systemd unit, View recent logs. Everything except
@@ -251,7 +269,7 @@ sufficient.
   pressing enter, not retyping 44 characters. The peer list shows a
   truncated fingerprint preview per row (the full one is what
   `ghostport check`/`keygen` print, for the real out-of-band
-  comparison). Same save/validate/no-live-reload behavior as the Links
+  comparison). Same save/validate/apply behavior as the Links
   tab.
 
 Colors come from the active `cybercore` theme throughout, not just a
@@ -352,6 +370,8 @@ crates/ghostport-core/     the forwarding engine -- no CLI/TUI dependencies
   src/config.rs               TOML schema + validation + save()
   src/stats.rs                live runtime counters (atomics), StatusSnapshot
   src/ipc.rs                  Unix-socket status server + client query
+  src/live.rs                 links and peers that can change while running
+  src/reload.rs               Unix-socket reload request, both sides
   src/peermatch.rs            multi-peer Noise_KK candidate matching
   src/protocol.rs             ControlMessage / StreamHello
   src/framing.rs              length-prefixed JSON over any AsyncRead/AsyncWrite
@@ -381,10 +401,8 @@ src/tui/                    management console (ratatui): app.rs (state), ui.rs 
 - A control connection that goes silent without erroring is dropped
   after 45s (three missed pings), so an outage can take that long to
   notice. Both sides need v0.1.3 or later for the full behavior.
-- A server can pin several peers, but there's still no *revocation while
-  running* — removing a `[[peers]]` entry only takes effect on the next
-  restart, and no per-peer rate limiting beyond Phase 1's per-IP limiter
-  (shared across all peers on that server).
+- No per-peer rate limiting beyond Phase 1's per-IP limiter (shared
+  across all peers on that server).
 - No persistent stream multiplexing — a burst of many simultaneous
   connections through one link means that many concurrent handshakes,
   not one shared pipe. Deliberate v1 tradeoff (see design decisions
@@ -392,8 +410,8 @@ src/tui/                    management console (ratatui): app.rs (state), ui.rs 
 - The TUI's Links tab edits `listen`/`target`/`mode`/`id` only — role,
   addresses, and key paths are set once at initial setup and aren't
   editable from the TUI yet (edit the TOML directly for those).
-- No live config reload — editing links in the TUI always needs a
-  restart (Service tab) to take effect.
+- A reload only covers TCP links and peers. Changing a UDP link, or the
+  peers of a server that has one, needs a restart.
 - The optional `ghostport-udp` plugin (`udp` Cargo feature, off by
   default) is forward-mode only, has no NAT-rebind session migration
   or rekeying, and no real replay-window enforcement yet (a bounded

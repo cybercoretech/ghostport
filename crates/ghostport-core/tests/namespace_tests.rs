@@ -150,10 +150,10 @@ fn forward_link_round_trips_across_real_network_namespaces() {
                         return 103;
                     }
 
-                    if state.links["fwd"].total_streams.load(Ordering::Relaxed) != 1 {
+                    if state.link("fwd").total_streams.load(Ordering::Relaxed) != 1 {
                         return 93;
                     }
-                    if state.links["fwd"].bytes_forward.load(Ordering::Relaxed) == 0 {
+                    if state.link("fwd").bytes_forward.load(Ordering::Relaxed) == 0 {
                         return 94;
                     }
 
@@ -224,7 +224,7 @@ fn forward_link_round_trips_across_real_network_namespaces() {
                         return 100;
                     }
 
-                    if state.links["fwd"].total_streams.load(Ordering::Relaxed) != 1 {
+                    if state.link("fwd").total_streams.load(Ordering::Relaxed) != 1 {
                         return 101;
                     }
 
@@ -350,10 +350,10 @@ fn reverse_link_round_trips_across_real_network_namespaces() {
                         return 68;
                     }
 
-                    if state.links["rev"].total_streams.load(Ordering::Relaxed) != 1 {
+                    if state.link("rev").total_streams.load(Ordering::Relaxed) != 1 {
                         return 69;
                     }
-                    if state.links["rev"].bytes_forward.load(Ordering::Relaxed) == 0 {
+                    if state.link("rev").bytes_forward.load(Ordering::Relaxed) == 0 {
                         return 70;
                     }
 

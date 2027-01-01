@@ -2,7 +2,7 @@ mod tui;
 
 use clap::{Parser, Subcommand};
 use ghostport_core::config::{Config, Role};
-use ghostport_core::{client, ipc, keys, peermatch, server, stats, theme};
+use ghostport_core::{client, ipc, keys, peermatch, reload, server, stats, theme};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -37,6 +37,14 @@ enum Commands {
         /// ~/.local/state/ghostport/ghostport.sock — override when
         /// running more than one instance on the same machine (they
         /// can't share a socket file).
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Apply an edited config to the running daemon without a restart.
+    /// Unchanged links keep their open connections.
+    Reload {
+        /// Path to the daemon's status socket. Defaults to
+        /// ~/.local/state/ghostport/ghostport.sock.
         #[arg(long)]
         socket: Option<PathBuf>,
     },
@@ -209,6 +217,19 @@ fn print_fingerprints_for_check(cfg: &Config) {
     }
 }
 
+async fn run_reload(socket: PathBuf) -> ExitCode {
+    match reload::request(&socket).await {
+        Ok(done) => {
+            println!("ghostport: {}", theme::ok(&format!("reloaded: {done}")));
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("ghostport: nothing was changed: {}", theme::err(&e));
+            ExitCode::FAILURE
+        }
+    }
+}
+
 async fn run_status(socket: PathBuf, watch: bool, json: bool) -> ExitCode {
     loop {
         match ipc::query_status(&socket).await {
@@ -341,30 +362,23 @@ async fn run_daemon(config_path: &Path, socket_path: PathBuf) -> ExitCode {
 
     let result = match role {
         Role::Server => {
-            let mut peers = Vec::with_capacity(cfg.peers.len());
-            for peer in &cfg.peers {
-                let public_key = match keys::decode_public_key(&peer.public_key) {
-                    Ok(k) => k,
-                    Err(e) => {
-                        eprintln!("ghostport: peer \"{}\": {e}", peer.name);
-                        return ExitCode::FAILURE;
-                    }
-                };
-                peers.push(peermatch::ResolvedPeer {
-                    name: peer.name.clone(),
-                    public_key,
-                    links: peer.links.iter().cloned().collect(),
-                });
-            }
+            let peers = match peermatch::resolve_peers(&cfg.peers) {
+                Ok(peers) => peers,
+                Err(e) => {
+                    eprintln!("ghostport: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
             let config = Arc::new(cfg);
             let peers = Arc::new(peers);
-            let core_fut = server::run(server::Context {
+            let core_ctx = server::Context {
                 config: config.clone(),
                 private_key: private_key.clone(),
                 peers: peers.clone(),
                 state,
                 socket_path,
-            });
+            };
+            let core_fut = server::run_reloadable(core_ctx, config_path.to_path_buf());
             #[cfg(feature = "udp")]
             {
                 let udp_fut = ghostport_udp::server::run(ghostport_udp::server::Context {
@@ -400,13 +414,14 @@ async fn run_daemon(config_path: &Path, socket_path: PathBuf) -> ExitCode {
             };
             let config = Arc::new(cfg);
             let peer_public_key = Arc::new(peer_public_key);
-            let core_fut = client::run(client::Context {
+            let core_ctx = client::Context {
                 config: config.clone(),
                 private_key: private_key.clone(),
                 peer_public_key: peer_public_key.clone(),
                 state,
                 socket_path,
-            });
+            };
+            let core_fut = client::run_reloadable(core_ctx, config_path.to_path_buf());
             #[cfg(feature = "udp")]
             {
                 let udp_fut = ghostport_udp::client::run(ghostport_udp::client::Context {
@@ -449,6 +464,11 @@ fn main() -> ExitCode {
             let socket = socket.unwrap_or_else(ipc::default_socket_path);
             let runtime = tokio::runtime::Runtime::new().expect("failed to start tokio runtime");
             runtime.block_on(run_daemon(&config, socket))
+        }
+        Commands::Reload { socket } => {
+            let socket = socket.unwrap_or_else(ipc::default_socket_path);
+            let runtime = tokio::runtime::Runtime::new().expect("failed to start tokio runtime");
+            runtime.block_on(run_reload(socket))
         }
         Commands::Status {
             socket,

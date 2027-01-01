@@ -41,6 +41,8 @@
 //!   only, works from behind NAT).
 //! - [`ipc`] — the status Unix-socket protocol (`ghostport status`/the
 //!   TUI both query this).
+//! - [`reload`] — asks a running daemon to apply its edited config
+//!   (`ghostport reload`).
 //! - [`theme`] — small ANSI color helpers for the daemon roles' own
 //!   connection-lifecycle logging (moved here from the binary once it
 //!   turned out `server`/`client`/`relay` depend on it directly, not
@@ -53,11 +55,13 @@ pub mod config;
 pub mod framing;
 pub mod ipc;
 pub mod keys;
+mod live;
 pub mod noise;
 pub mod peermatch;
 pub mod protocol;
 pub mod ratelimit;
 pub mod relay;
+pub mod reload;
 pub mod server;
 pub mod stats;
 pub mod theme;
