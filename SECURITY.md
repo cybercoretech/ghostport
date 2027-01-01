@@ -81,8 +81,10 @@ What GhostPort's design actually defends against, and what it doesn't
 
 ### `ghostport-udp` (optional `udp` feature)
 
-A separate plugin crate (`crates/ghostport-udp`), off by default,
-forward-mode only. Reuses the same `Noise_KK` handshake and pinned-key
+A separate plugin crate (`crates/ghostport-udp`), included in the
+downloads from v0.3.0 and off by default when building from source.
+It opens no port unless a link uses `transport = "udp"`. Forward-mode
+only. Reuses the same `Noise_KK` handshake and pinned-key
 guarantee above — it is not a separate protocol with its own,
 un-reviewed cryptography.
 

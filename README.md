@@ -133,6 +133,28 @@ can serve their reverse links at the same time. A reverse-mode request
 only goes to a peer whose `links` include it. If more than one connected
 peer has the same reverse link, either of them may get each request.
 
+### UDP links
+
+A forward link can carry UDP. Add `transport = "udp"` to the link on
+both sides, then set the shared UDP address: `listen_udp` on the server
+and `server_udp_addr` on the client.
+
+```toml
+# server
+listen_udp = "0.0.0.0:9002"
+
+[[links]]
+id = "game"
+mode = "forward"
+transport = "udp"
+target = "127.0.0.1:27015"
+```
+
+The downloads include this from v0.3.0. No UDP port is opened unless a
+link uses it. To build from source with it, use
+`cargo build --release --features udp`. UDP support is newer than TCP;
+see [SECURITY.md](SECURITY.md) for what it doesn't protect against yet.
+
 ### Example config — client (laptop, roams networks)
 
 ```toml
