@@ -85,6 +85,14 @@ fn banner() {
 
 fn run_keygen(out: &str) -> ExitCode {
     let path = expand_tilde(out);
+    if path.exists() {
+        eprintln!(
+            "ghostport: {} already exists, so nothing was changed. Every paired machine \
+             pins this key. To make a new one, move it away first or pick another --out path.",
+            path.display()
+        );
+        return ExitCode::FAILURE;
+    }
     let kp = keys::generate();
 
     if let Err(e) = keys::save_private_key(&path, &kp.private) {

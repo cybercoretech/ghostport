@@ -1,3 +1,5 @@
+# Template: the TUI's "Install systemd unit" fills in the @...@ values.
+# To install by hand, replace each one yourself (see the README).
 [Unit]
 Description=GhostPort — encrypted, NAT-traversing port forwarder
 Documentation=https://github.com/cybercoretech/ghostport
@@ -6,10 +8,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=raven
-Group=raven
-WorkingDirectory=/home/raven/tools/daemons/ghostport
-ExecStart=/home/raven/.cargo-target/release/ghostport run /home/raven/.config/ghostport/config.toml
+User=@USER@
+ExecStart="@BIN@" run "@CONFIG@"
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=10
@@ -28,14 +28,10 @@ ProtectHome=read-only
 # this grants the parent XDG state directory (which reliably exists on
 # any normal user account) rather than gambling on that ordering.
 #
-# Hardcoded rather than %h -- verified via a real run that %h resolved
-# to /root here despite User=raven being set (systemctl show printed
-# ReadWritePaths=/root/.local/state), silently granting write access to
-# the wrong directory entirely and leaving the real IPC socket bind
-# broken. Matches this file's existing convention of hardcoded absolute
-# paths (WorkingDirectory, ExecStart) rather than introducing the only
-# specifier-based path in the file.
-ReadWritePaths=/home/raven/.local/state
+# A full path rather than %h -- in a system unit %h is root's home even
+# with User= set, which grants write access to the wrong directory and
+# breaks the status socket.
+ReadWritePaths="@HOME@/.local/state"
 PrivateTmp=true
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX

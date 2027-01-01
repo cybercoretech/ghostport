@@ -14,13 +14,20 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 
 /// Mirrors `server::HANDSHAKE_TIMEOUT` — a hung dial (e.g. a network
 /// intermediary that accepts the TCP connection but never completes the
 /// Noise exchange) would otherwise block the client's connect path
 /// indefinitely.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How many data tunnels may be connecting at once. The server allows an
+/// address [`crate::ratelimit::MAX_ATTEMPTS_PER_WINDOW`] unfinished
+/// handshakes before it treats it as a flood, and the control channel
+/// needs room under that too. Streams past this wait their turn, which
+/// takes a round trip or two.
+static DATA_HANDSHAKES: Semaphore = Semaphore::const_new(6);
 
 /// Everything one running client instance needs, shared (via `Arc`)
 /// across its listener/control tasks.
@@ -137,20 +144,29 @@ async fn dial_data_tunnel_and_relay(
         .server_data_addr
         .clone()
         .expect("validated: client role requires server_data_addr");
-    let tcp = TcpStream::connect(&server_data_addr).await?;
     let handshake =
         noise::initiator(&ctx.private_key, &ctx.peer_public_key).map_err(std::io::Error::other)?;
-    let mut tunnel =
-        match tokio::time::timeout(HANDSHAKE_TIMEOUT, NoiseStream::handshake(tcp, handshake)).await
-        {
-            Ok(result) => result.map_err(std::io::Error::other)?,
+    let mut tunnel = {
+        let _turn = DATA_HANDSHAKES
+            .acquire()
+            .await
+            .map_err(std::io::Error::other)?;
+        let connect = async {
+            let tcp = TcpStream::connect(&server_data_addr).await?;
+            NoiseStream::handshake(tcp, handshake)
+                .await
+                .map_err(std::io::Error::other)
+        };
+        match tokio::time::timeout(HANDSHAKE_TIMEOUT, connect).await {
+            Ok(result) => result?,
             Err(_) => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
-                    "handshake timed out",
+                    "connecting timed out",
                 ))
             }
-        };
+        }
+    };
     framing::send_json(
         &mut tunnel,
         &StreamHello {

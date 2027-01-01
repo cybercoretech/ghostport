@@ -42,6 +42,14 @@ const STREAM_HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// their first ping 15s after connecting.
 const CONTROL_PROOF_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// How long a connection on a `reverse`-mode link waits for the client
+/// to claim it.
+const PENDING_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Most connections that may wait for the client at once, across all
+/// links. Anyone who can reach a reverse link's port can open one.
+const MAX_PENDING_STREAMS: usize = 256;
+
 /// Streams accepted on a `reverse`-mode link's listener, waiting to be
 /// claimed by a data-tunnel connection the client dials in response to
 /// the `OpenStream` signal. Removed either when claimed, or by the
@@ -77,7 +85,8 @@ pub struct Context {
 
 /// Runs the server role: a reverse-mode listener for each configured
 /// reverse link, the status IPC server, and the control/data accept
-/// loops. Runs until the process exits.
+/// loops. Runs until the process exits, or returns an error right away
+/// if the control or data port can't be opened.
 pub async fn run(ctx: Context) -> std::io::Result<()> {
     let listen_control = ctx
         .config
@@ -89,6 +98,9 @@ pub async fn run(ctx: Context) -> std::io::Result<()> {
         .listen_data
         .clone()
         .expect("validated: server role requires listen_data");
+
+    let control_listener = bind_channel("control", &listen_control).await?;
+    let data_listener = bind_channel("data", &listen_data).await?;
 
     let pending: PendingStreams = Arc::new(Mutex::new(HashMap::new()));
     let next_stream_id = Arc::new(AtomicU64::new(1));
@@ -126,19 +138,41 @@ pub async fn run(ctx: Context) -> std::io::Result<()> {
 
     let ctx_data = Arc::new(ctx);
     let ctx_control = ctx_data.clone();
-    let pending_data = pending.clone();
+    let pending_control = pending.clone();
+    let pending_data = pending;
 
     let control_limiter = limiter.clone();
     let data_limiter = limiter;
     let control_task = tokio::spawn(async move {
-        run_control_accept_loop(ctx_control, listen_control, open_stream_rx, control_limiter).await
+        run_control_accept_loop(
+            ctx_control,
+            control_listener,
+            open_stream_rx,
+            pending_control,
+            control_limiter,
+        )
+        .await
     });
     let data_task = tokio::spawn(async move {
-        run_data_accept_loop(ctx_data, listen_data, pending_data, data_limiter).await
+        run_data_accept_loop(ctx_data, data_listener, pending_data, data_limiter).await
     });
 
     let _ = tokio::join!(control_task, data_task, ipc_task);
     Ok(())
+}
+
+async fn bind_channel(name: &str, addr: &str) -> std::io::Result<TcpListener> {
+    let listener = TcpListener::bind(addr).await.map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("failed to open the {name} port {addr}: {e}"),
+        )
+    })?;
+    println!(
+        "ghostport: {}",
+        theme::ok(&format!("{name} channel listening on {addr}"))
+    );
+    Ok(listener)
 }
 
 async fn spawn_reverse_listener(
@@ -178,40 +212,38 @@ async fn spawn_reverse_listener(
             }
         };
         let stream_id = next_stream_id.fetch_add(1, Ordering::Relaxed);
-        pending
-            .lock()
-            .await
-            .insert(stream_id, (link_id.clone(), external_conn));
-
-        if open_stream_tx
-            .send(ControlMessage::OpenStream {
-                link_id: link_id.clone(),
-                stream_id,
-            })
-            .await
-            .is_err()
         {
-            // No control session has ever connected (channel closed only
-            // if the accept loop itself is gone) — nothing to do but drop.
-            pending.lock().await.remove(&stream_id);
-            eprintln!(
-                "ghostport: [{}] {}",
-                theme::accent(&link_id),
-                theme::warn(&format!(
-                    "{peer_addr}: control channel unavailable, dropping"
-                ))
-            );
-            continue;
-        }
-
-        let link_id_cleanup = link_id.clone();
-        let pending_cleanup = pending.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            if pending_cleanup.lock().await.remove(&stream_id).is_some() {
+            let mut pending = pending.lock().await;
+            if pending.len() >= MAX_PENDING_STREAMS {
                 eprintln!(
                     "ghostport: [{}] {}",
-                    theme::accent(&link_id_cleanup),
+                    theme::accent(&link_id),
+                    theme::warn(&format!(
+                        "{peer_addr}: too many connections already waiting for the client, dropping"
+                    ))
+                );
+                continue;
+            }
+            pending.insert(stream_id, (link_id.clone(), external_conn));
+        }
+
+        // One task per connection, so its deadline runs from the moment
+        // it was accepted even when nothing is reading `open_stream_rx`.
+        let link_id = link_id.clone();
+        let pending = pending.clone();
+        let open_stream_tx = open_stream_tx.clone();
+        tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + PENDING_STREAM_TIMEOUT;
+            let request = ControlMessage::OpenStream {
+                link_id: link_id.clone(),
+                stream_id,
+            };
+            let _ = tokio::time::timeout_at(deadline, open_stream_tx.send(request)).await;
+            tokio::time::sleep_until(deadline).await;
+            if pending.lock().await.remove(&stream_id).is_some() {
+                eprintln!(
+                    "ghostport: [{}] {}",
+                    theme::accent(&link_id),
                     theme::warn(&format!(
                         "stream {stream_id} timed out waiting for the client to respond (offline?)"
                     ))
@@ -228,27 +260,11 @@ type AuthenticatedControlConn = (NoiseStream<TcpStream>, std::net::SocketAddr, S
 
 async fn run_control_accept_loop(
     ctx: Arc<Context>,
-    listen_addr: String,
+    listener: TcpListener,
     mut open_stream_rx: mpsc::Receiver<ControlMessage>,
+    pending: PendingStreams,
     limiter: Arc<HandshakeLimiter>,
 ) {
-    let listener = match TcpListener::bind(&listen_addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!(
-                "ghostport: {}",
-                theme::err(&format!(
-                    "fatal: failed to bind control listener {listen_addr}: {e}"
-                ))
-            );
-            return;
-        }
-    };
-    println!(
-        "ghostport: {}",
-        theme::ok(&format!("control channel listening on {listen_addr}"))
-    );
-
     // Accepting and handshaking happen in their own spawned task per
     // connection rather than inline in this loop -- a connection that
     // opens a socket and never sends a byte would otherwise hold up
@@ -348,7 +364,12 @@ async fn run_control_accept_loop(
 
         let (mut read_half, mut write_half) = tokio::io::split(noise_stream);
         {
-            let session = run_control_session(&mut read_half, &mut write_half, &mut open_stream_rx);
+            let session = run_control_session(
+                &mut read_half,
+                &mut write_half,
+                &mut open_stream_rx,
+                &pending,
+            );
             tokio::pin!(session);
             loop {
                 tokio::select! {
@@ -411,6 +432,7 @@ async fn run_control_session(
     read_half: &mut ReadHalf<NoiseStream<TcpStream>>,
     write_half: &mut WriteHalf<NoiseStream<TcpStream>>,
     open_stream_rx: &mut mpsc::Receiver<ControlMessage>,
+    pending: &PendingStreams,
 ) {
     let (ping_tx, mut ping_rx) = mpsc::channel::<()>(1);
     let read = async {
@@ -434,6 +456,12 @@ async fn run_control_session(
                 Some(msg) = open_stream_rx.recv() => msg,
                 else => return,
             };
+            // Queued while no client was online, and since timed out.
+            if let ControlMessage::OpenStream { stream_id, .. } = &msg {
+                if !pending.lock().await.contains_key(stream_id) {
+                    continue;
+                }
+            }
             if framing::send_json(write_half, &msg).await.is_err() {
                 return;
             }
@@ -447,27 +475,10 @@ async fn run_control_session(
 
 async fn run_data_accept_loop(
     ctx: Arc<Context>,
-    listen_addr: String,
+    listener: TcpListener,
     pending: PendingStreams,
     limiter: Arc<HandshakeLimiter>,
 ) {
-    let listener = match TcpListener::bind(&listen_addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!(
-                "ghostport: {}",
-                theme::err(&format!(
-                    "fatal: failed to bind data listener {listen_addr}: {e}"
-                ))
-            );
-            return;
-        }
-    };
-    println!(
-        "ghostport: {}",
-        theme::ok(&format!("data channel listening on {listen_addr}"))
-    );
-
     loop {
         let (tcp, peer_addr) = match listener.accept().await {
             Ok(v) => v,

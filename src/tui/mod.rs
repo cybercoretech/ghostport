@@ -2,6 +2,7 @@ mod app;
 mod format;
 mod templates;
 mod ui;
+mod unit;
 
 pub use app::App;
 use app::{Mode, ServiceAction, Tab};
@@ -14,17 +15,11 @@ use crossterm::terminal::{
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 const SERVICE_NAME: &str = "ghostport";
-/// Embedded at compile time so "install unit" doesn't need to know
-/// where the source repo lives at runtime — the installed binary
-/// carries its own copy of the template regardless of where it ends up
-/// (e.g. symlinked into ~/.local/bin, run from a completely different
-/// working directory).
-const UNIT_FILE: &str = include_str!("../../systemd/ghostport.service");
 
 pub fn run(config_path: PathBuf, socket_path: PathBuf) -> ExitCode {
     let mut app = match App::new(config_path, socket_path) {
@@ -315,7 +310,7 @@ fn run_pending_service_action(
     let Some(action) = app.pending_service_action.take() else {
         return;
     };
-    let _ = run_service_action_suspended(terminal, action);
+    let _ = run_service_action_suspended(terminal, action, &app.config_path);
     refresh_service_info(app);
     app.apply_status(runtime.block_on(ghostport_core::ipc::query_status(&app.socket_path)));
 }
@@ -329,6 +324,7 @@ fn run_pending_service_action(
 fn run_service_action_suspended(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     action: ServiceAction,
+    config_path: &Path,
 ) -> io::Result<()> {
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
@@ -351,7 +347,7 @@ fn run_service_action_suspended(
                 Err(e) => println!("[ghostport] failed to run systemctl: {e}"),
             }
         }
-        ServiceAction::InstallUnit => install_unit()?,
+        ServiceAction::InstallUnit => install_unit(config_path)?,
         ServiceAction::ViewLogs => {
             println!("[ghostport] running: journalctl -u {SERVICE_NAME} -n 50 --no-pager");
             io::stdout().flush()?;
@@ -379,12 +375,19 @@ fn run_service_action_suspended(
     terminal.clear()
 }
 
-/// Writes the embedded unit file to `/etc/systemd/system/ghostport.service`
+/// Writes the unit file, filled in for this user, to `/etc/systemd/system/ghostport.service`
 /// via `sudo tee` (no temp file needed — the content is piped straight
 /// into the privileged write) and reloads systemd's unit cache. Doesn't
 /// overwrite silently: the confirm prompt before this runs is the same
 /// y/n every other Service action gets.
-fn install_unit() -> io::Result<()> {
+fn install_unit(config_path: &Path) -> io::Result<()> {
+    let unit = match unit::for_this_user(config_path) {
+        Ok(unit) => unit,
+        Err(e) => {
+            println!("[ghostport] install failed: {e}");
+            return Ok(());
+        }
+    };
     println!("[ghostport] installing systemd/ghostport.service to /etc/systemd/system/ (sudo tee)");
     io::stdout().flush()?;
 
@@ -396,7 +399,7 @@ fn install_unit() -> io::Result<()> {
     tee.stdin
         .take()
         .expect("stdin was piped")
-        .write_all(UNIT_FILE.as_bytes())?;
+        .write_all(unit.as_bytes())?;
     match tee.wait() {
         Ok(s) if s.success() => println!("[ghostport] unit file installed"),
         Ok(s) => {
