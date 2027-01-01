@@ -331,6 +331,7 @@
         <span class="pill mute">forward</span>
         <span class="pill mute">reverse</span>
         <span class="pill mute">multi-peer</span>
+        <span class="pill mute">tcp + udp</span>
         <span class="pill mute">systemd-hardened</span>
       </div>
     </div>
@@ -366,6 +367,7 @@ studio-web     <span class="tok-violet">reverse</span>        1        3       5
       <h2>Both directions, from<br>one binary.</h2>
       <p><strong>Forward</strong> links reach a service near the server from a port on your machine &mdash; the normal <code class="mono">ssh -L</code> case.</p>
       <p><strong>Reverse</strong> links expose something on your machine through the server, even though your machine can't accept inbound connections at all. No public IP, no port-forwarding on your router. Several machines can share their own reverse links through one server at the same time.</p>
+      <p>Links carry <strong>TCP</strong> by default. Forward links can carry <strong>UDP</strong> too, and no UDP port opens unless a link uses it.</p>
       <p>Every link is declared once on each side &mdash; <code class="mono">ghostport check</code> validates internal consistency before anything starts.</p>
     </div>
     <div class="gwin feature-visual">
@@ -463,7 +465,7 @@ with the peer to catch a transcription error):
       <div class="feature-kicker">Management</div>
       <h2>A TUI that's actually<br>a console.</h2>
       <p>Four tabs: live <strong>Status</strong> with per-link throughput estimates, a full link editor with <strong>templates</strong> (SSH, Postgres, Redis, dev server&hellip;), <strong>Service</strong> control (start, stop, enable, install, recent logs), and <strong>Peers</strong> to choose which machines may connect and which links they can use.</p>
-      <p>Every edit is validated before it's ever written &mdash; the same <code class="mono">Config::validate()</code> the daemon itself runs.</p>
+      <p>Every edit is validated before it's ever written &mdash; the same <code class="mono">Config::validate()</code> the daemon itself runs. Save with <code class="mono">s</code>, then press <code class="mono">r</code> to apply it to the running daemon.</p>
     </div>
     <div class="gwin feature-visual">
       <div class="gwin-bar">
@@ -481,14 +483,43 @@ laptop  3a:9f:41&hellip;  homedb, laptop-dev
 phone   c7:12:8e&hellip;  homedb
 
 <span class="tok-dim">─────────────────────────────────────</span>
-<span class="tok-muted">a</span> add   <span class="tok-muted">e</span> edit   <span class="tok-muted">d</span> remove   <span class="tok-muted">s</span> save</pre>
+<span class="tok-muted">a</span> add   <span class="tok-muted">e</span> edit   <span class="tok-muted">d</span> remove
+<span class="tok-muted">s</span> save  <span class="tok-muted">r</span> apply</pre>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="feature" id="reload">
+  <div class="wrap feature-grid">
+    <div class="feature-copy">
+      <div class="feature-kicker">Live changes</div>
+      <h2>Change a link without<br>dropping the rest.</h2>
+      <p>Edit the config and run <code class="mono">ghostport reload</code>. Links you didn't touch keep their open connections.</p>
+      <p>Remove a machine and it's <strong>cut off right away</strong>, open connections included. If anything can't be applied, nothing changes and GhostPort tells you why.</p>
+      <p>Keys, server addresses and UDP links still need a restart.</p>
+    </div>
+    <div class="gwin feature-visual">
+      <div class="gwin-bar">
+        <div class="gwin-id">
+          <svg class="gwin-mark" viewBox="0 0 40 40"><path d="M20 6C11 6 6 14 6 22v10l5-4 5 4 4-4 4 4 4-4 5 4V22c0-8-5-16-13-16Z" fill="#DCE9EF"/><ellipse cx="15" cy="21" rx="2.6" ry="3.8" fill="#0B1017"/><ellipse cx="25" cy="21" rx="2.6" ry="3.8" fill="#0B1017"/></svg>
+          <span class="gwin-label">ghostport reload</span>
+        </div>
+        <div class="gwin-live"><span class="gwin-dot"></span>live</div>
+      </div>
+      <div class="gwin-body">
+        <pre><span class="tok-muted">$</span> <span class="tok-white">ghostport reload</span>
+ghostport: <span class="tok-cyan">reloaded: added link "photos"</span>
+
+<span class="tok-muted">$</span> <span class="tok-white">ghostport reload</span>
+ghostport: <span class="tok-cyan">reloaded: removed peer "tv"</span></pre>
       </div>
     </div>
   </div>
 </section>
 
 <section class="feature" id="hardened">
-  <div class="wrap feature-grid">
+  <div class="wrap feature-grid rev">
     <div class="feature-copy">
       <div class="feature-kicker">Deployment</div>
       <h2>Hardened by default,<br>not by luck.</h2>
