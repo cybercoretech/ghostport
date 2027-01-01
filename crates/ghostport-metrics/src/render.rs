@@ -136,6 +136,7 @@ mod tests {
             control_connected_since_secs_ago: Some(42),
             control_peer_addr: Some("1.2.3.4:5".to_string()),
             control_peer_name: Some("laptop".to_string()),
+            control_sessions: vec![],
             links: vec![LinkSnapshot {
                 id: "db".to_string(),
                 mode: "forward".to_string(),

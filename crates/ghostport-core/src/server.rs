@@ -4,9 +4,9 @@
 //! NAT/unpredictable networks (it only ever needs to make outbound
 //! connections, never accept one).
 //!
-//! Only one control session is active at a time. A peer that reconnects
-//! replaces its own earlier session once it proves it's live; a
-//! different peer waits until the active session ends.
+//! Each peer has its own control session, so several can serve their
+//! reverse links at the same time. A peer that reconnects replaces its
+//! own earlier session once it proves it's live.
 
 use crate::config::{Config, LinkMode, Transport};
 use crate::peermatch::{self, ResolvedPeer};
@@ -15,14 +15,14 @@ use crate::ratelimit::HandshakeLimiter;
 use crate::stats::SharedState;
 use crate::{framing, ipc, relay, theme};
 use snowstorm::NoiseStream;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{ReadHalf, WriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, OwnedSemaphorePermit};
 
 /// How long a handshake attempt (Noise handshake, or the underlying TCP
 /// connect for the client) is allowed to sit before it's abandoned. A
@@ -38,7 +38,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAM_HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a new control connection has to send its first message when
-/// another session is already active. Clients older than v0.1.3 send
+/// the same peer already has a session. Clients older than v0.1.3 send
 /// their first ping 15s after connecting.
 const CONTROL_PROOF_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -50,14 +50,83 @@ const PENDING_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 /// links. Anyone who can reach a reverse link's port can open one.
 const MAX_PENDING_STREAMS: usize = 256;
 
-/// Streams accepted on a `reverse`-mode link's listener, waiting to be
-/// claimed by a data-tunnel connection the client dials in response to
-/// the `OpenStream` signal. Removed either when claimed, or by the
-/// per-entry timeout in `spawn_reverse_listener` if the client never
-/// answers (e.g. it's offline). Each entry keeps the id of the link it
-/// arrived on, so a peer can't claim a stream from a link it isn't
-/// allowed to use.
-type PendingStreams = Arc<Mutex<HashMap<u64, (String, TcpStream)>>>;
+/// One connection accepted on a `reverse`-mode link's listener.
+struct PendingStream {
+    /// The link it arrived on, so a peer can't claim a stream from a
+    /// link it isn't allowed to use.
+    link_id: String,
+    conn: TcpStream,
+    /// Whether a control session has already been asked to fetch it.
+    requested: bool,
+}
+
+/// Streams waiting to be claimed by a data-tunnel connection the client
+/// dials in response to an `OpenStream` signal. Removed either when
+/// claimed, or by the per-entry timeout in `spawn_reverse_listener` if
+/// no client answers (e.g. it's offline).
+struct PendingStreams {
+    streams: Mutex<HashMap<u64, PendingStream>>,
+    /// Wakes every control session to look for a request it can serve.
+    added: watch::Sender<()>,
+}
+
+impl PendingStreams {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            streams: Mutex::new(HashMap::new()),
+            added: watch::Sender::new(()),
+        })
+    }
+
+    /// Adds a stream, or returns `false` if too many are already waiting.
+    async fn add(&self, stream_id: u64, link_id: String, conn: TcpStream) -> bool {
+        let mut streams = self.streams.lock().await;
+        if streams.len() >= MAX_PENDING_STREAMS {
+            return false;
+        }
+        let stream = PendingStream {
+            link_id,
+            conn,
+            requested: false,
+        };
+        streams.insert(stream_id, stream);
+        drop(streams);
+        self.added.send_replace(());
+        true
+    }
+
+    /// The oldest stream on one of `links` that nobody has been asked to
+    /// fetch yet, as the message that asks for it.
+    async fn next_request(&self, links: &HashSet<String>) -> Option<ControlMessage> {
+        let mut streams = self.streams.lock().await;
+        let (stream_id, stream) = streams
+            .iter_mut()
+            .filter(|(_, s)| !s.requested && links.contains(&s.link_id))
+            .min_by_key(|(id, _)| **id)?;
+        stream.requested = true;
+        Some(ControlMessage::OpenStream {
+            link_id: stream.link_id.clone(),
+            stream_id: *stream_id,
+        })
+    }
+
+    /// Takes a stream, but only for the link it arrived on.
+    async fn claim(&self, stream_id: u64, link_id: &str) -> Option<TcpStream> {
+        let mut streams = self.streams.lock().await;
+        if streams.get(&stream_id)?.link_id != link_id {
+            return None;
+        }
+        streams.remove(&stream_id).map(|s| s.conn)
+    }
+}
+
+/// The live control session of each peer, by peer name. Dropping an
+/// entry's sender ends that session.
+#[derive(Default)]
+struct ControlSessions {
+    active: Mutex<HashMap<String, (u64, oneshot::Sender<()>)>>,
+    next_id: AtomicU64,
+}
 
 /// Everything one running server instance needs, shared (via `Arc`)
 /// across its listener/accept tasks.
@@ -102,9 +171,8 @@ pub async fn run(ctx: Context) -> std::io::Result<()> {
     let control_listener = bind_channel("control", &listen_control).await?;
     let data_listener = bind_channel("data", &listen_data).await?;
 
-    let pending: PendingStreams = Arc::new(Mutex::new(HashMap::new()));
+    let pending = PendingStreams::new();
     let next_stream_id = Arc::new(AtomicU64::new(1));
-    let (open_stream_tx, open_stream_rx) = mpsc::channel::<ControlMessage>(32);
     let limiter = HandshakeLimiter::new();
 
     for link in &ctx.config.links {
@@ -125,7 +193,6 @@ pub async fn run(ctx: Context) -> std::io::Result<()> {
                 listen_addr,
                 pending.clone(),
                 next_stream_id.clone(),
-                open_stream_tx.clone(),
             ));
         }
     }
@@ -147,7 +214,6 @@ pub async fn run(ctx: Context) -> std::io::Result<()> {
         run_control_accept_loop(
             ctx_control,
             control_listener,
-            open_stream_rx,
             pending_control,
             control_limiter,
         )
@@ -178,9 +244,8 @@ async fn bind_channel(name: &str, addr: &str) -> std::io::Result<TcpListener> {
 async fn spawn_reverse_listener(
     link_id: String,
     listen_addr: String,
-    pending: PendingStreams,
+    pending: Arc<PendingStreams>,
     next_stream_id: Arc<AtomicU64>,
-    open_stream_tx: mpsc::Sender<ControlMessage>,
 ) {
     let listener = match TcpListener::bind(&listen_addr).await {
         Ok(l) => l,
@@ -212,35 +277,22 @@ async fn spawn_reverse_listener(
             }
         };
         let stream_id = next_stream_id.fetch_add(1, Ordering::Relaxed);
-        {
-            let mut pending = pending.lock().await;
-            if pending.len() >= MAX_PENDING_STREAMS {
-                eprintln!(
-                    "ghostport: [{}] {}",
-                    theme::accent(&link_id),
-                    theme::warn(&format!(
-                        "{peer_addr}: too many connections already waiting for the client, dropping"
-                    ))
-                );
-                continue;
-            }
-            pending.insert(stream_id, (link_id.clone(), external_conn));
+        if !pending.add(stream_id, link_id.clone(), external_conn).await {
+            eprintln!(
+                "ghostport: [{}] {}",
+                theme::accent(&link_id),
+                theme::warn(&format!(
+                    "{peer_addr}: too many connections already waiting for a client, dropping"
+                ))
+            );
+            continue;
         }
 
-        // One task per connection, so its deadline runs from the moment
-        // it was accepted even when nothing is reading `open_stream_rx`.
         let link_id = link_id.clone();
         let pending = pending.clone();
-        let open_stream_tx = open_stream_tx.clone();
         tokio::spawn(async move {
-            let deadline = tokio::time::Instant::now() + PENDING_STREAM_TIMEOUT;
-            let request = ControlMessage::OpenStream {
-                link_id: link_id.clone(),
-                stream_id,
-            };
-            let _ = tokio::time::timeout_at(deadline, open_stream_tx.send(request)).await;
-            tokio::time::sleep_until(deadline).await;
-            if pending.lock().await.remove(&stream_id).is_some() {
+            tokio::time::sleep(PENDING_STREAM_TIMEOUT).await;
+            if pending.streams.lock().await.remove(&stream_id).is_some() {
                 eprintln!(
                     "ghostport: [{}] {}",
                     theme::accent(&link_id),
@@ -253,192 +305,175 @@ async fn spawn_reverse_listener(
     }
 }
 
-/// A connection that's completed its Noise handshake, handed from the
-/// acceptor task to the session processor below, along with which
-/// configured peer it matched.
-type AuthenticatedControlConn = (NoiseStream<TcpStream>, std::net::SocketAddr, String);
-
 async fn run_control_accept_loop(
     ctx: Arc<Context>,
     listener: TcpListener,
-    mut open_stream_rx: mpsc::Receiver<ControlMessage>,
-    pending: PendingStreams,
+    pending: Arc<PendingStreams>,
     limiter: Arc<HandshakeLimiter>,
 ) {
-    // Accepting and handshaking happen in their own spawned task per
+    let sessions = Arc::new(ControlSessions::default());
+    // Handshaking and serving happen in their own spawned task per
     // connection rather than inline in this loop -- a connection that
     // opens a socket and never sends a byte would otherwise hold up
-    // *every* subsequent accept (including the real peer's) for up to
-    // HANDSHAKE_TIMEOUT each time, since a naive single loop can't move
-    // on to accept() again until the current handshake attempt resolves.
-    // The rate limiter above only has teeth if bogus connections can't
-    // starve it of the chance to even run. Sessions themselves are still
-    // processed strictly one at a time below.
-    let (authenticated_tx, mut authenticated_rx) = mpsc::channel::<AuthenticatedControlConn>(4);
-    let accept_ctx = ctx.clone();
-    tokio::spawn(async move {
-        loop {
-            let (tcp, peer_addr) = match listener.accept().await {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!(
-                        "ghostport: {}",
-                        theme::err(&format!("control accept failed: {e}"))
-                    );
-                    continue;
-                }
-            };
-
-            let Some(permit) = limiter.try_acquire(peer_addr.ip()).await else {
+    // *every* subsequent accept (including a real peer's) for up to
+    // HANDSHAKE_TIMEOUT each time. The rate limiter only has teeth if
+    // bogus connections can't starve it of the chance to even run.
+    loop {
+        let (mut tcp, peer_addr) = match listener.accept().await {
+            Ok(v) => v,
+            Err(e) => {
                 eprintln!(
                     "ghostport: {}",
-                    theme::warn(&format!(
-                        "control: rejected {peer_addr} (too many recent handshake attempts)"
-                    ))
+                    theme::err(&format!("control accept failed: {e}"))
                 );
                 continue;
-            };
-
-            let authenticated_tx = authenticated_tx.clone();
-            let limiter = limiter.clone();
-            let private_key = accept_ctx.private_key.clone();
-            let peers = accept_ctx.peers.clone();
-            tokio::spawn(async move {
-                let mut tcp = tcp;
-                let result = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-                    let (peer_index, state) = peermatch::match_peer(&mut tcp, &private_key, &peers)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    let stream = NoiseStream::handshake(tcp, state)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    Ok::<_, String>((stream, peer_index))
-                })
-                .await;
-                drop(permit);
-                match result {
-                    Ok(Ok((stream, peer_index))) => {
-                        // An authenticated peer's handshake does not count against its budget.
-                        limiter.forgive(peer_addr.ip()).await;
-                        let _ = authenticated_tx
-                            .send((stream, peer_addr, peers[peer_index].name.clone()))
-                            .await;
-                    }
-                    Ok(Err(e)) => {
-                        eprintln!(
-                            "ghostport: {}",
-                            theme::err(&format!("control: handshake with {peer_addr} failed: {e}"))
-                        );
-                    }
-                    Err(_) => {
-                        eprintln!(
-                            "ghostport: {}",
-                            theme::warn(&format!("control: handshake with {peer_addr} timed out"))
-                        );
-                    }
-                }
-            });
-        }
-    });
-
-    let (proven_tx, mut proven_rx) = mpsc::channel::<AuthenticatedControlConn>(4);
-    let mut waiting: VecDeque<AuthenticatedControlConn> = VecDeque::new();
-    loop {
-        let (noise_stream, peer_addr, peer_name) = match waiting.pop_front() {
-            Some(conn) => conn,
-            None => tokio::select! {
-                Some(conn) = authenticated_rx.recv() => conn,
-                Some(conn) = proven_rx.recv() => conn,
-                else => return,
-            },
+            }
         };
-        println!(
-            "ghostport: {}",
-            theme::ok(&format!(
-                "control channel connected from {peer_addr} (peer \"{peer_name}\")"
-            ))
-        );
-        ctx.state
-            .control
-            .set_connected(peer_addr.to_string(), Some(peer_name.clone()));
 
-        let (mut read_half, mut write_half) = tokio::io::split(noise_stream);
-        {
-            let session = run_control_session(
-                &mut read_half,
-                &mut write_half,
-                &mut open_stream_rx,
-                &pending,
+        let Some(permit) = limiter.try_acquire(peer_addr.ip()).await else {
+            eprintln!(
+                "ghostport: {}",
+                theme::warn(&format!(
+                    "control: rejected {peer_addr} (too many recent handshake attempts)"
+                ))
             );
-            tokio::pin!(session);
-            loop {
-                tokio::select! {
-                    () = &mut session => break,
-                    Some(conn) = authenticated_rx.recv() => {
-                        tokio::spawn(prove_control_conn(conn, proven_tx.clone()));
-                    }
-                    Some(conn) = proven_rx.recv() => {
-                        waiting.retain(|(_, _, name)| *name != conn.2);
-                        if conn.2 == peer_name {
-                            waiting.push_front(conn);
-                            break;
-                        }
-                        waiting.push_back(conn);
-                    }
+            continue;
+        };
+
+        let ctx = ctx.clone();
+        let limiter = limiter.clone();
+        let pending = pending.clone();
+        let sessions = sessions.clone();
+        tokio::spawn(async move {
+            let result = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+                let (peer_index, state) =
+                    peermatch::match_peer(&mut tcp, &ctx.private_key, &ctx.peers)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                let stream = NoiseStream::handshake(tcp, state)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok::<_, String>((stream, peer_index))
+            })
+            .await;
+            drop(permit);
+            match result {
+                Ok(Ok((stream, peer_index))) => {
+                    // An authenticated peer's handshake does not count against its budget.
+                    limiter.forgive(peer_addr.ip()).await;
+                    let peer = &ctx.peers[peer_index];
+                    serve_control_conn(
+                        &ctx, stream, peer_addr, peer, &pending, &sessions, &limiter,
+                    )
+                    .await;
+                }
+                Ok(Err(e)) => {
+                    eprintln!(
+                        "ghostport: {}",
+                        theme::err(&format!("control: handshake with {peer_addr} failed: {e}"))
+                    );
+                }
+                Err(_) => {
+                    eprintln!(
+                        "ghostport: {}",
+                        theme::warn(&format!("control: handshake with {peer_addr} timed out"))
+                    );
                 }
             }
-        }
-        ctx.state.control.set_disconnected();
-        println!(
-            "ghostport: {}",
-            theme::warn(&format!(
-                "control channel disconnected from {peer_addr}, awaiting reconnect"
-            ))
-        );
+        });
     }
+}
+
+/// Makes an authenticated connection its peer's live control session and
+/// runs it to the end. Each peer has at most one; a newer connection
+/// from the same peer replaces it, once it has proved it's live.
+async fn serve_control_conn(
+    ctx: &Context,
+    mut stream: NoiseStream<TcpStream>,
+    peer_addr: SocketAddr,
+    peer: &ResolvedPeer,
+    pending: &PendingStreams,
+    sessions: &ControlSessions,
+    limiter: &Arc<HandshakeLimiter>,
+) {
+    let mut active = sessions.active.lock().await;
+    if active.contains_key(&peer.name) {
+        drop(active);
+        if !prove_control_conn(&mut stream).await {
+            return;
+        }
+        active = sessions.active.lock().await;
+    }
+    let id = sessions.next_id.fetch_add(1, Ordering::Relaxed);
+    let (stop_tx, stop_rx) = oneshot::channel();
+    active.insert(peer.name.clone(), (id, stop_tx));
+    ctx.state
+        .control
+        .set_connected(peer_addr.to_string(), Some(peer.name.clone()));
+    drop(active);
+    let _vouch = limiter.vouch(peer_addr.ip());
+    println!(
+        "ghostport: {}",
+        theme::ok(&format!(
+            "control channel connected from {peer_addr} (peer \"{}\")",
+            peer.name
+        ))
+    );
+
+    tokio::select! {
+        () = run_control_session(stream, &peer.links, pending) => {}
+        _ = stop_rx => {} // replaced by a newer connection
+    }
+
+    let mut active = sessions.active.lock().await;
+    if active.get(&peer.name).is_some_and(|(live, _)| *live == id) {
+        active.remove(&peer.name);
+        ctx.state.control.set_peer_disconnected(&peer.name);
+    }
+    drop(active);
+    println!(
+        "ghostport: {}",
+        theme::warn(&format!(
+            "control channel disconnected from {peer_addr} (peer \"{}\")",
+            peer.name
+        ))
+    );
 }
 
 /// Waits for a newly connected control session to send a valid message,
-/// answers it, then hands the session over. A handshake alone isn't
-/// proof of a live peer: `Noise_KK`'s first message can be recorded and
-/// replayed, and the responder finishes its side without hearing back.
-/// Only used while another session is active, so a replay can't
-/// displace a working one.
-async fn prove_control_conn(
-    mut conn: AuthenticatedControlConn,
-    proven_tx: mpsc::Sender<AuthenticatedControlConn>,
-) {
+/// and answers it. A handshake alone isn't proof of a live peer:
+/// `Noise_KK`'s first message can be recorded and replayed, and the
+/// responder finishes its side without hearing back. Only used while
+/// the same peer has another session, so a replay can't displace a
+/// working one.
+async fn prove_control_conn(stream: &mut NoiseStream<TcpStream>) -> bool {
     let first = tokio::time::timeout(
         CONTROL_PROOF_TIMEOUT,
-        framing::recv_json::<ControlMessage>(&mut conn.0),
+        framing::recv_json::<ControlMessage>(stream),
     )
     .await;
-    if !matches!(first, Ok(Ok(ControlMessage::Ping))) {
-        return;
-    }
-    if framing::send_json(&mut conn.0, &ControlMessage::Pong)
-        .await
-        .is_ok()
-    {
-        let _ = proven_tx.send(conn).await;
-    }
+    matches!(first, Ok(Ok(ControlMessage::Ping)))
+        && framing::send_json(stream, &ControlMessage::Pong)
+            .await
+            .is_ok()
 }
 
 /// Runs one control session until it fails or goes silent for
-/// [`CONTROL_IDLE_TIMEOUT`]. Reading and writing are separate loops
-/// because `recv_json` can't be safely cancelled partway through a
-/// message, which a single `select!` over both would do.
+/// [`CONTROL_IDLE_TIMEOUT`], asking the peer to fetch streams waiting on
+/// any of `links`. Reading and writing are separate loops because
+/// `recv_json` can't be safely cancelled partway through a message,
+/// which a single `select!` over both would do.
 async fn run_control_session(
-    read_half: &mut ReadHalf<NoiseStream<TcpStream>>,
-    write_half: &mut WriteHalf<NoiseStream<TcpStream>>,
-    open_stream_rx: &mut mpsc::Receiver<ControlMessage>,
+    stream: NoiseStream<TcpStream>,
+    links: &HashSet<String>,
     pending: &PendingStreams,
 ) {
+    let (mut read_half, mut write_half) = tokio::io::split(stream);
     let (ping_tx, mut ping_rx) = mpsc::channel::<()>(1);
     let read = async {
         while let Ok(Ok(msg)) = tokio::time::timeout(
             CONTROL_IDLE_TIMEOUT,
-            framing::recv_json::<ControlMessage>(read_half),
+            framing::recv_json::<ControlMessage>(&mut read_half),
         )
         .await
         {
@@ -450,19 +485,22 @@ async fn run_control_session(
         }
     };
     let write = async {
+        // Subscribed before the first look, so nothing added in between
+        // can be missed.
+        let mut added = pending.added.subscribe();
         loop {
-            let msg = tokio::select! {
-                Some(()) = ping_rx.recv() => ControlMessage::Pong,
-                Some(msg) = open_stream_rx.recv() => msg,
-                else => return,
-            };
-            // Queued while no client was online, and since timed out.
-            if let ControlMessage::OpenStream { stream_id, .. } = &msg {
-                if !pending.lock().await.contains_key(stream_id) {
-                    continue;
+            let msg = if ping_rx.try_recv().is_ok() {
+                ControlMessage::Pong
+            } else if let Some(request) = pending.next_request(links).await {
+                request
+            } else {
+                tokio::select! {
+                    Some(()) = ping_rx.recv() => ControlMessage::Pong,
+                    Ok(()) = added.changed() => continue,
+                    else => return,
                 }
-            }
-            if framing::send_json(write_half, &msg).await.is_err() {
+            };
+            if framing::send_json(&mut write_half, &msg).await.is_err() {
                 return;
             }
         }
@@ -476,7 +514,7 @@ async fn run_control_session(
 async fn run_data_accept_loop(
     ctx: Arc<Context>,
     listener: TcpListener,
-    pending: PendingStreams,
+    pending: Arc<PendingStreams>,
     limiter: Arc<HandshakeLimiter>,
 ) {
     loop {
@@ -518,7 +556,7 @@ async fn run_data_accept_loop(
 async fn handle_data_connection(
     ctx: Arc<Context>,
     mut tcp: TcpStream,
-    pending: PendingStreams,
+    pending: Arc<PendingStreams>,
     permit: OwnedSemaphorePermit,
     limiter: Arc<HandshakeLimiter>,
 ) -> std::io::Result<()> {
@@ -596,14 +634,7 @@ async fn handle_data_connection(
             Ok(())
         }
         (LinkMode::Reverse, Some(stream_id)) => {
-            let claimed = {
-                let mut pending = pending.lock().await;
-                match pending.get(&stream_id) {
-                    Some((owner, _)) if *owner == link.id => pending.remove(&stream_id),
-                    _ => None,
-                }
-            };
-            let Some((_, external_conn)) = claimed else {
+            let Some(external_conn) = pending.claim(stream_id, &link.id).await else {
                 return Err(std::io::Error::other(format!(
                     "stream {stream_id} for link \"{}\" is unknown or already timed out",
                     link.id

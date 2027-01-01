@@ -52,6 +52,7 @@ struct TestServer {
     control: String,
     data: String,
     link_a: String,
+    link_b: String,
     public_key: Vec<u8>,
     alice: Vec<u8>,
     bob: Vec<u8>,
@@ -60,7 +61,8 @@ struct TestServer {
 impl TestServer {
     async fn start() -> Self {
         let (server_kp, alice, bob) = (keys::generate(), keys::generate(), keys::generate());
-        let (control, data, link_a) = (free_addr(), free_addr(), free_addr());
+        let (control, data) = (free_addr(), free_addr());
+        let (link_a, link_b) = (free_addr(), free_addr());
         let peer = |name: &str, key: &[u8], link: &str| PeerConfig {
             name: name.to_string(),
             public_key: keys::encode_public_key(key),
@@ -82,7 +84,7 @@ impl TestServer {
             server_udp_addr: None,
             links: vec![
                 reverse_link("a", Some(link_a.clone()), None),
-                reverse_link("b", Some(free_addr()), None),
+                reverse_link("b", Some(link_b.clone()), None),
             ],
         };
         assert!(config.validate().is_empty(), "{:?}", config.validate());
@@ -107,6 +109,7 @@ impl TestServer {
             control,
             data,
             link_a,
+            link_b,
             public_key: server_kp.public,
             alice: alice.private,
             bob: bob.private,
@@ -131,9 +134,7 @@ impl TestServer {
 
     /// Connects an outside user to link "a", who sends `hello` straight away.
     async fn user_on_link_a(&self) -> TcpStream {
-        let mut user = TcpStream::connect(&self.link_a).await.unwrap();
-        user.write_all(b"hello").await.unwrap();
-        user
+        user_on(&self.link_a).await
     }
 }
 
@@ -144,10 +145,20 @@ async fn next(control: &mut NoiseStream<TcpStream>) -> ControlMessage {
         .expect("the control session should be open")
 }
 
+async fn user_on(link_addr: &str) -> TcpStream {
+    let mut user = TcpStream::connect(link_addr).await.unwrap();
+    user.write_all(b"hello").await.unwrap();
+    user
+}
+
 async fn next_stream_id(control: &mut NoiseStream<TcpStream>) -> u64 {
+    next_stream_id_on(control, "a").await
+}
+
+async fn next_stream_id_on(control: &mut NoiseStream<TcpStream>, link: &str) -> u64 {
     match next(control).await {
-        ControlMessage::OpenStream { link_id, stream_id } if link_id == "a" => stream_id,
-        other => panic!("expected OpenStream for link \"a\", got {other:?}"),
+        ControlMessage::OpenStream { link_id, stream_id } if link_id == link => stream_id,
+        other => panic!("expected OpenStream for link {link:?}, got {other:?}"),
     }
 }
 
@@ -384,4 +395,64 @@ async fn a_burst_of_connections_all_get_through() {
     }
     let answered = users.join_all().await.into_iter().filter(|ok| *ok).count();
     assert_eq!(answered, 100);
+}
+
+#[tokio::test]
+async fn two_peers_serve_their_own_reverse_links_at_the_same_time() {
+    let server = TestServer::start().await;
+    let mut alice = server.dial(&server.control, &server.alice).await;
+    let mut bob = server.dial(&server.control, &server.bob).await;
+    sleep(Duration::from_millis(200)).await;
+
+    // Interleaved, so a request going to the wrong peer would show up.
+    for _ in 0..3 {
+        let _user_b = user_on(&server.link_b).await;
+        let _user_a = server.user_on_link_a().await;
+        let for_bob = next_stream_id_on(&mut bob, "b").await;
+        let for_alice = next_stream_id_on(&mut alice, "a").await;
+        for (key, link, id) in [(&server.bob, "b", for_bob), (&server.alice, "a", for_alice)] {
+            let mut tunnel = server.claim(key, link, id).await;
+            let mut buf = [0u8; 5];
+            timeout(SOON, tunnel.read_exact(&mut buf))
+                .await
+                .expect("the claimed stream should answer")
+                .unwrap();
+            assert_eq!(&buf, b"hello");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_request_waits_for_a_peer_that_may_use_the_link() {
+    let server = TestServer::start().await;
+    let mut alice = server.dial(&server.control, &server.alice).await;
+    sleep(Duration::from_millis(200)).await;
+
+    let _user = user_on(&server.link_b).await;
+    let heard = timeout(
+        Duration::from_secs(1),
+        framing::recv_json::<ControlMessage>(&mut alice),
+    )
+    .await;
+    assert!(
+        heard.is_err(),
+        "alice must not hear about link b: {heard:?}"
+    );
+
+    // Bob comes online while the user is still waiting.
+    let mut bob = server.dial(&server.control, &server.bob).await;
+    next_stream_id_on(&mut bob, "b").await;
+}
+
+#[tokio::test]
+async fn one_peer_leaving_does_not_disturb_another() {
+    let server = TestServer::start().await;
+    let mut alice = server.dial(&server.control, &server.alice).await;
+    let bob = server.dial(&server.control, &server.bob).await;
+    sleep(Duration::from_millis(200)).await;
+    drop(bob);
+    sleep(Duration::from_millis(200)).await;
+
+    let _user = server.user_on_link_a().await;
+    next_stream_id(&mut alice).await;
 }

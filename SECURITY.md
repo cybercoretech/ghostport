@@ -36,6 +36,9 @@ What GhostPort's design actually defends against, and what it doesn't
   stream per request) was cut off after 10 streams a minute. Only that
   one attempt is forgiven: failed attempts from the same address, such
   as an attacker behind the same NAT, still count in full.
+  Since v0.2.0 an address also gets 10 more for each peer with a live
+  control session from it, so several peers behind one router don't trip
+  the limit. Anyone else sharing that address gets the same room.
 - **A stuck/malicious connection blocking the real peer.** The control
   listener no longer handshakes inline in its single accept loop — a
   connection that opens a socket and never sends a byte can no longer
@@ -73,10 +76,6 @@ What GhostPort's design actually defends against, and what it doesn't
   next restart (no live revocation), and Phase 1's connection-flood
   limiter (`crates/ghostport-core/src/ratelimit.rs`) is shared across
   all peers on that server, not tracked separately per identity.
-  Reverse-mode links are additionally bound by the pre-existing
-  one-active-control-session-at-a-time design — only whichever peer
-  currently holds the control connection can be signaled to fulfill a
-  reverse-mode request; forward-mode links have no such constraint.
 
 ### `ghostport-udp` (optional `udp` feature)
 
@@ -124,10 +123,8 @@ session table forever.
 
 One server, one or more independently-pinned clients, each restricted
 to its own subset of links. Still not a general multi-tenant system:
-there's no live peer revocation, no per-peer rate-limit isolation
-(Phase 1's limiter is shared across every peer on a server), and
-reverse-mode links are still constrained by the single-active-control-
-session design (see above). This model works for "a handful of
+there's no live peer revocation and no per-peer rate-limit isolation
+(Phase 1's limiter is shared across every peer on a server). This model works for "a handful of
 machines/people you personally trust and administer," not for
 onboarding untrusted or self-service users — if you're evaluating this
 for something closer to that, the threat model above hasn't been

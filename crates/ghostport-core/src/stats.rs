@@ -10,7 +10,7 @@
 use crate::config::{Config, Role};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -41,40 +41,56 @@ impl LinkStats {
     }
 }
 
-/// Live status of the single control connection (connected/not, since
-/// when, and which peer).
-#[derive(Default)]
-pub struct ControlStatus {
-    connected: AtomicBool,
-    /// Unix timestamp (seconds) of the current/most recent connect —
-    /// plain `Mutex` is fine here, this changes on the order of
-    /// "occasionally", not per-stream.
-    connected_since: Mutex<Option<u64>>,
-    peer_addr: Mutex<Option<String>>,
+/// One live control connection.
+#[derive(Clone)]
+struct ControlSession {
+    addr: String,
     /// Which configured peer this connection matched, server-role only
     /// (`None` on the client side — a client only ever has one server
-    /// to name, so there's nothing to disambiguate). Meaningful now
-    /// that a server can have more than one allowed peer.
-    peer_name: Mutex<Option<String>>,
+    /// to name, so there's nothing to disambiguate).
+    name: Option<String>,
+    /// Unix timestamp (seconds).
+    since: u64,
+}
+
+/// Live status of the control connections: one per connected peer on a
+/// server, at most one on a client.
+#[derive(Default)]
+pub struct ControlStatus {
+    /// Oldest first. A plain `Mutex` is fine here, this changes on the
+    /// order of "occasionally", not per-stream.
+    sessions: Mutex<Vec<ControlSession>>,
+    /// The most recent connection, kept after it ends so status output
+    /// can still say who it was.
+    last: Mutex<Option<ControlSession>>,
 }
 
 impl ControlStatus {
-    /// Records a fresh control connection: marks connected, timestamps
-    /// it, and remembers the peer's address and (server-role only)
-    /// matched name.
+    /// Records a fresh control connection, replacing any earlier one
+    /// from the same peer.
     pub fn set_connected(&self, peer_addr: String, peer_name: Option<String>) {
-        self.connected.store(true, Ordering::Relaxed);
-        *self.connected_since.lock().expect("not poisoned") = Some(now_unix());
-        *self.peer_addr.lock().expect("not poisoned") = Some(peer_addr);
-        *self.peer_name.lock().expect("not poisoned") = peer_name;
+        let session = ControlSession {
+            addr: peer_addr,
+            name: peer_name,
+            since: now_unix(),
+        };
+        let mut sessions = self.sessions.lock().expect("not poisoned");
+        sessions.retain(|s| s.name != session.name);
+        sessions.push(session.clone());
+        *self.last.lock().expect("not poisoned") = Some(session);
     }
 
-    /// Marks the control connection as no longer connected. Leaves the
-    /// last-known peer address/name in place (only `connected` and
-    /// `connected_since`-reporting change) so status output can still
-    /// say who it was.
+    /// Marks every control connection as gone.
     pub fn set_disconnected(&self) {
-        self.connected.store(false, Ordering::Relaxed);
+        self.sessions.lock().expect("not poisoned").clear();
+    }
+
+    /// Marks one peer's control connection as gone (server role).
+    pub fn set_peer_disconnected(&self, peer_name: &str) {
+        self.sessions
+            .lock()
+            .expect("not poisoned")
+            .retain(|s| s.name.as_deref() != Some(peer_name));
     }
 }
 
@@ -120,21 +136,28 @@ impl SharedState {
     /// each link's mode (not stored in `LinkStats` itself) and the
     /// authoritative link ordering.
     pub fn snapshot(&self, config: &Config) -> StatusSnapshot {
-        let control_connected = self.control.connected.load(Ordering::Relaxed);
+        let sessions = self.control.sessions.lock().expect("not poisoned").clone();
+        let newest = sessions.last().cloned();
+        let shown = newest
+            .clone()
+            .or_else(|| self.control.last.lock().expect("not poisoned").clone());
+        let (addr, name) = shown.map_or((None, None), |s| (Some(s.addr), s.name));
         StatusSnapshot {
             schema_version: 1,
             role: format!("{:?}", self.role).to_lowercase(),
             uptime_secs: now_unix().saturating_sub(self.started_at),
-            control_connected,
-            control_connected_since_secs_ago: self
-                .control
-                .connected_since
-                .lock()
-                .expect("not poisoned")
-                .filter(|_| control_connected)
-                .map(|t| now_unix().saturating_sub(t)),
-            control_peer_addr: self.control.peer_addr.lock().expect("not poisoned").clone(),
-            control_peer_name: self.control.peer_name.lock().expect("not poisoned").clone(),
+            control_connected: newest.is_some(),
+            control_connected_since_secs_ago: newest.map(|s| now_unix().saturating_sub(s.since)),
+            control_peer_addr: addr,
+            control_peer_name: name,
+            control_sessions: sessions
+                .into_iter()
+                .map(|s| ControlSessionSnapshot {
+                    peer_name: s.name,
+                    peer_addr: s.addr,
+                    connected_secs: now_unix().saturating_sub(s.since),
+                })
+                .collect(),
             links: config
                 .links
                 .iter()
@@ -166,6 +189,17 @@ pub struct LinkSnapshot {
     pub bytes_back: u64,
 }
 
+/// One live control connection at snapshot time.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ControlSessionSnapshot {
+    /// The peer's configured name (server role only).
+    pub peer_name: Option<String>,
+    /// The peer's socket address.
+    pub peer_addr: String,
+    /// Seconds since this connection was established.
+    pub connected_secs: u64,
+}
+
 /// The full point-in-time daemon status, as served over the status IPC
 /// socket and consumed by `ghostport status`/the TUI.
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -177,7 +211,7 @@ pub struct StatusSnapshot {
     pub role: String,
     /// Seconds since this daemon instance started.
     pub uptime_secs: u64,
-    /// Whether the control connection is currently up.
+    /// Whether any control connection is currently up.
     pub control_connected: bool,
     /// Seconds since the current control connection was established;
     /// `None` when not connected.
@@ -186,6 +220,10 @@ pub struct StatusSnapshot {
     pub control_peer_addr: Option<String>,
     /// The control peer's matched config name (server role only).
     pub control_peer_name: Option<String>,
+    /// Every live control connection, oldest first. The `control_*`
+    /// fields above describe the newest. Missing from v0.1.4 and earlier.
+    #[serde(default)]
+    pub control_sessions: Vec<ControlSessionSnapshot>,
     /// Per-link snapshots, in config order.
     pub links: Vec<LinkSnapshot>,
 }
@@ -269,6 +307,48 @@ mod tests {
         // "since" is only meaningful while connected; not reported once
         // disconnected rather than showing a stale timestamp.
         assert!(snap.control_connected_since_secs_ago.is_none());
+    }
+
+    #[test]
+    fn every_connected_peer_is_listed() {
+        let cfg = sample_config();
+        let state = SharedState::new(&cfg);
+        let connect = |addr: &str, name: &str| {
+            state
+                .control
+                .set_connected(addr.to_string(), Some(name.to_string()));
+        };
+        let listed = || -> Vec<(String, String)> {
+            let sessions = state.snapshot(&cfg).control_sessions;
+            sessions
+                .into_iter()
+                .map(|s| (s.peer_name.unwrap(), s.peer_addr))
+                .collect()
+        };
+        let pair = |name: &str, addr: &str| (name.to_string(), addr.to_string());
+
+        connect("1.1.1.1:1", "alice");
+        connect("2.2.2.2:2", "bob");
+        connect("3.3.3.3:3", "alice"); // reconnected from somewhere else
+        assert_eq!(
+            listed(),
+            [pair("bob", "2.2.2.2:2"), pair("alice", "3.3.3.3:3")]
+        );
+
+        state.control.set_peer_disconnected("alice");
+        assert_eq!(listed(), [pair("bob", "2.2.2.2:2")]);
+        let snap = state.snapshot(&cfg);
+        assert!(snap.control_connected);
+        assert_eq!(snap.control_peer_name.as_deref(), Some("bob"));
+    }
+
+    #[test]
+    fn a_snapshot_from_an_older_daemon_still_parses() {
+        let cfg = sample_config();
+        let mut old = serde_json::to_value(SharedState::new(&cfg).snapshot(&cfg)).unwrap();
+        old.as_object_mut().unwrap().remove("control_sessions");
+        let snap: StatusSnapshot = serde_json::from_value(old).unwrap();
+        assert!(snap.control_sessions.is_empty());
     }
 
     #[test]
