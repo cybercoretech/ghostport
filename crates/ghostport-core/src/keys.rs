@@ -50,7 +50,8 @@ pub fn public_key_path(private_key_path: &Path) -> PathBuf {
 /// directory (mode `0700`) if needed and locking the file itself to
 /// `0600` afterward.
 pub fn save_private_key(path: &Path, private: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
+    // A bare filename has an empty parent: the current folder, left as it is.
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
     }
