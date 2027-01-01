@@ -130,7 +130,8 @@ to resolve on the dialing side.
 Real constraint worth knowing: reverse-mode links are still bound by
 GhostPort's one-active-control-session-at-a-time design (unchanged by
 multi-peer support) — only whichever peer currently holds the control
-connection can be signaled to fulfill a reverse-mode request. Forward-
+connection can be signaled to fulfill a reverse-mode request. Other
+peers' control connections wait, and retry about every 45s. Forward-
 mode links have no such constraint; each data tunnel authenticates and
 dials independently, so multiple peers can use their own forward links
 concurrently today.
@@ -381,12 +382,9 @@ src/tui/                    management console (ratatui): app.rs (state), ui.rs 
 
 ## 🗺 Known limitations
 
-- No deadline-based dead-peer detection on the control channel beyond a
-  read/write error actually occurring — a connection that goes silently
-  half-dead (open but unresponsive) without erroring won't trigger a
-  reconnect until something else notices. Ping/Pong every 15s exists
-  mainly to keep NAT mappings alive on unpredictable WiFi, not as a full
-  liveness state machine.
+- A control connection that goes silent without erroring is dropped
+  after 45s (three missed pings), so an outage can take that long to
+  notice. Both sides need v0.1.3 or later for the full behavior.
 - A server can pin several peers, but there's still no *revocation while
   running* — removing a `[[peers]]` entry only takes effect on the next
   restart, and no per-peer rate limiting beyond Phase 1's per-IP limiter
