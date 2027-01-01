@@ -261,3 +261,118 @@ async fn the_client_reconnects_when_the_server_goes_silent() {
         .expect("the client should give up on the silent session and dial again")
         .unwrap();
 }
+
+#[tokio::test]
+async fn connections_time_out_and_are_forgotten_while_no_client_is_online() {
+    let server = TestServer::start().await;
+    let mut users = Vec::new();
+    for _ in 0..40 {
+        users.push(TcpStream::connect(&server.link_a).await.unwrap());
+    }
+    sleep(Duration::from_secs(12)).await; // each may wait 10s for a client
+    for (i, user) in users.iter_mut().enumerate() {
+        let closed = timeout(Duration::from_millis(200), user.read(&mut [0u8; 1])).await;
+        assert!(closed.is_ok(), "connection {i} is still hanging");
+    }
+
+    // The client must only hear about connections that are still waiting.
+    let mut control = server.dial(&server.control, &server.alice).await;
+    let _user = server.user_on_link_a().await;
+    let stream_id = next_stream_id(&mut control).await;
+    let mut tunnel = server.claim(&server.alice, "a", stream_id).await;
+    let mut buf = [0u8; 5];
+    timeout(SOON, tunnel.read_exact(&mut buf))
+        .await
+        .expect("the first request should be a live one")
+        .unwrap();
+    assert_eq!(&buf, b"hello");
+}
+
+#[tokio::test]
+async fn the_server_stops_with_an_error_when_a_port_is_taken() {
+    for taken_is_control in [true, false] {
+        let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let taken_addr = taken.local_addr().unwrap().to_string();
+        let (control, data) = if taken_is_control {
+            (taken_addr.clone(), free_addr())
+        } else {
+            (free_addr(), taken_addr.clone())
+        };
+        let config = Config {
+            role: Role::Server,
+            private_key_path: PathBuf::new(),
+            peer_public_key: None,
+            peers: vec![],
+            listen_control: Some(control),
+            listen_data: Some(data),
+            listen_udp: None,
+            server_control_addr: None,
+            server_data_addr: None,
+            server_udp_addr: None,
+            links: vec![],
+        };
+        let run = server::run(server::Context {
+            state: Arc::new(stats::SharedState::new(&config)),
+            config: Arc::new(config),
+            private_key: Arc::new(keys::generate().private),
+            peers: Arc::new(vec![]),
+            socket_path: scratch_socket_path(),
+        });
+        let error = timeout(SOON, run)
+            .await
+            .expect("the server should stop, not run without its port")
+            .expect_err("a taken port is an error");
+        assert!(error.to_string().contains(&taken_addr), "{error}");
+    }
+}
+
+/// The server's flood protection counts unfinished handshakes per
+/// address, so a client opening many streams at once must pace itself.
+#[tokio::test]
+async fn a_burst_of_connections_all_get_through() {
+    let server = TestServer::start().await;
+    let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = echo.accept().await {
+            tokio::spawn(async move {
+                let (mut r, mut w) = sock.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+    let config = Config {
+        role: Role::Client,
+        private_key_path: PathBuf::new(),
+        peer_public_key: Some(keys::encode_public_key(&server.public_key)),
+        peers: vec![],
+        listen_control: None,
+        listen_data: None,
+        listen_udp: None,
+        server_control_addr: Some(server.control.clone()),
+        server_data_addr: Some(server.data.clone()),
+        server_udp_addr: None,
+        links: vec![reverse_link("a", None, Some(echo_addr))],
+    };
+    tokio::spawn(client::run(client::Context {
+        state: Arc::new(stats::SharedState::new(&config)),
+        config: Arc::new(config),
+        private_key: Arc::new(server.alice.clone()),
+        peer_public_key: Arc::new(server.public_key.clone()),
+        socket_path: scratch_socket_path(),
+    }));
+
+    let mut users = tokio::task::JoinSet::new();
+    for _ in 0..100 {
+        let addr = server.link_a.clone();
+        users.spawn(async move {
+            let mut user = TcpStream::connect(addr).await.unwrap();
+            user.write_all(b"hello").await.unwrap();
+            let mut buf = [0u8; 5];
+            let got = timeout(Duration::from_secs(9), user.read_exact(&mut buf)).await;
+            matches!(got, Ok(Ok(_))) && &buf == b"hello"
+        });
+    }
+    let answered = users.join_all().await.into_iter().filter(|ok| *ok).count();
+    assert_eq!(answered, 100);
+}

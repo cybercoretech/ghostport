@@ -163,12 +163,15 @@ the peer's file to cross-check the other half of a link.
 
 ## 🖥️ systemd
 
-A unit template is at `systemd/ghostport.service` (`Restart=on-failure`,
-matching WraithFlow/VortexWall's convention). Not installed by default —
-copy it to `/etc/systemd/system/`. Its `User`/`Group`/`WorkingDirectory`/
-`ExecStart` paths are hardcoded to this repo's own dev machine, not
-templated — edit them for your own user/paths before installing, then
+The easiest way is the TUI: **Service → Install systemd unit** fills in
+your user, your binary and the config you opened. Then run
 `sudo systemctl enable --now ghostport`.
+
+To install by hand, copy `systemd/ghostport.service` to
+`/etc/systemd/system/` and replace `@USER@`, `@HOME@`, `@BIN@` (the full
+path to `ghostport`) and `@CONFIG@` (the full path to your config).
+`~/.local/state` has to exist. `ghostport-firewall.service` works the
+same way, with its own binary and config.
 
 Sandboxed (`NoNewPrivileges`, `ProtectSystem=strict`,
 `ProtectHome=read-only` + a narrow `ReadWritePaths` for the one
@@ -176,10 +179,7 @@ directory it actually writes to, an empty `CapabilityBoundingSet`,
 `RestrictAddressFamilies`, and the standard
 `MemoryDenyWriteExecute`/`LockPersonality`/`ProtectKernel*` block) —
 `systemd-analyze security ghostport.service` scores 4.8 ("OK") on this
-unit. If you adjust the paths above, double-check `ReadWritePaths` too:
-it's hardcoded (not `%h`-based) after finding that `%h` resolved to the
-wrong home directory in real testing despite `User=` being set — see
-the comment in the unit file.
+unit.
 
 ## 📊 Status IPC
 
@@ -232,9 +232,9 @@ sufficient.
   `sudo systemctl <action> ghostport` inheriting this process's stdio so
   the password prompt appears exactly as if typed directly — same
   convention as WraithFlow's `--admin` flags — then restores the TUI.
-  "Install systemd unit" writes the *actual* `systemd/ghostport.service`
-  content (embedded into the binary at compile time via `include_str!`,
-  so it works regardless of where the binary ends up) to
+  "Install systemd unit" fills in `systemd/ghostport.service` (embedded
+  into the binary at compile time via `include_str!`) with your user,
+  this binary's path and the config you opened, then writes it to
   `/etc/systemd/system/` via `sudo tee`, then `systemctl daemon-reload` —
   no more manually copying the template first. "View recent logs" runs
   `journalctl -u ghostport -n 50 --no-pager` — deliberately no sudo, same

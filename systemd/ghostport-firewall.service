@@ -1,3 +1,4 @@
+# Template: replace each @...@ value before installing (see the README).
 [Unit]
 Description=ghostport-firewall — watches ghostport's journal and blackholes offending IPs via nftables
 Documentation=https://github.com/cybercoretech/ghostport
@@ -7,14 +8,12 @@ BindsTo=ghostport.service
 
 [Service]
 Type=simple
-User=raven
-Group=raven
+User=@USER@
 # Read access to the system journal (journalctl -u ghostport) without
 # running as root -- the default ACL on /var/log/journal grants this
 # to the systemd-journal group.
 SupplementaryGroups=systemd-journal
-WorkingDirectory=/home/raven/tools/daemons/ghostport
-ExecStart=/home/raven/.cargo-target/release/ghostport-firewall --config /home/raven/.config/ghostport-firewall/config.toml
+ExecStart="@BIN@" --config "@CONFIG@"
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=10
