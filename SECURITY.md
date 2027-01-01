@@ -135,8 +135,7 @@ validated for it.
 
 ## Reporting a vulnerability
 
-Email **darkstardevx@gmail.com** (primary) or, as a backup,
-**cybercore.sh@gmail.com**. Include:
+Email **[security@cybercoretech.net](mailto:security@cybercoretech.net)**. Include:
 
 - the affected file/commit and a minimal repro or PoC
 - what you'd expect to happen instead
@@ -148,5 +147,6 @@ shipped.
 
 ## Supported versions
 
-Only the latest commit on `main` is supported — there's no tagged
-release yet.
+Only the [latest release](https://github.com/cybercoretech/ghostport/releases/latest)
+is supported. v0.1.2 and earlier have a known security hole on servers
+with two or more clients, fixed in v0.1.3.
