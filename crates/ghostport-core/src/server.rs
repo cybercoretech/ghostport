@@ -4,18 +4,18 @@
 //! NAT/unpredictable networks (it only ever needs to make outbound
 //! connections, never accept one).
 //!
-//! Only one control connection is meaningful at a time (single pinned
-//! peer pair) — the accept loop below handles one session fully before
-//! accepting the next, rather than juggling concurrent sessions.
+//! Only one control session is active at a time. A peer that reconnects
+//! replaces its own earlier session once it proves it's live; a
+//! different peer waits until the active session ends.
 
 use crate::config::{Config, LinkMode, Transport};
 use crate::peermatch::{self, ResolvedPeer};
-use crate::protocol::{ControlMessage, StreamHello};
+use crate::protocol::{ControlMessage, StreamHello, CONTROL_IDLE_TIMEOUT};
 use crate::ratelimit::HandshakeLimiter;
 use crate::stats::SharedState;
 use crate::{framing, ipc, relay, theme};
 use snowstorm::NoiseStream;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -37,12 +37,19 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// nothing else ever times out this phase.
 const STREAM_HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a new control connection has to send its first message when
+/// another session is already active. Clients older than v0.1.3 send
+/// their first ping 15s after connecting.
+const CONTROL_PROOF_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Streams accepted on a `reverse`-mode link's listener, waiting to be
 /// claimed by a data-tunnel connection the client dials in response to
 /// the `OpenStream` signal. Removed either when claimed, or by the
 /// per-entry timeout in `spawn_reverse_listener` if the client never
-/// answers (e.g. it's offline).
-type PendingStreams = Arc<Mutex<HashMap<u64, TcpStream>>>;
+/// answers (e.g. it's offline). Each entry keeps the id of the link it
+/// arrived on, so a peer can't claim a stream from a link it isn't
+/// allowed to use.
+type PendingStreams = Arc<Mutex<HashMap<u64, (String, TcpStream)>>>;
 
 /// Everything one running server instance needs, shared (via `Arc`)
 /// across its listener/accept tasks.
@@ -171,7 +178,10 @@ async fn spawn_reverse_listener(
             }
         };
         let stream_id = next_stream_id.fetch_add(1, Ordering::Relaxed);
-        pending.lock().await.insert(stream_id, external_conn);
+        pending
+            .lock()
+            .await
+            .insert(stream_id, (link_id.clone(), external_conn));
 
         if open_stream_tx
             .send(ControlMessage::OpenStream {
@@ -247,10 +257,7 @@ async fn run_control_accept_loop(
     // on to accept() again until the current handshake attempt resolves.
     // The rate limiter above only has teeth if bogus connections can't
     // starve it of the chance to even run. Sessions themselves are still
-    // processed strictly one at a time below -- that part of the
-    // original design (single pinned peer pair, only one session is
-    // ever meaningful) is unchanged, just decoupled from accept-loop
-    // liveness.
+    // processed strictly one at a time below.
     let (authenticated_tx, mut authenticated_rx) = mpsc::channel::<AuthenticatedControlConn>(4);
     let accept_ctx = ctx.clone();
     tokio::spawn(async move {
@@ -318,7 +325,17 @@ async fn run_control_accept_loop(
         }
     });
 
-    while let Some((noise_stream, peer_addr, peer_name)) = authenticated_rx.recv().await {
+    let (proven_tx, mut proven_rx) = mpsc::channel::<AuthenticatedControlConn>(4);
+    let mut waiting: VecDeque<AuthenticatedControlConn> = VecDeque::new();
+    loop {
+        let (noise_stream, peer_addr, peer_name) = match waiting.pop_front() {
+            Some(conn) => conn,
+            None => tokio::select! {
+                Some(conn) = authenticated_rx.recv() => conn,
+                Some(conn) = proven_rx.recv() => conn,
+                else => return,
+            },
+        };
         println!(
             "ghostport: {}",
             theme::ok(&format!(
@@ -327,10 +344,29 @@ async fn run_control_accept_loop(
         );
         ctx.state
             .control
-            .set_connected(peer_addr.to_string(), Some(peer_name));
+            .set_connected(peer_addr.to_string(), Some(peer_name.clone()));
 
         let (mut read_half, mut write_half) = tokio::io::split(noise_stream);
-        run_control_session(&mut read_half, &mut write_half, &mut open_stream_rx).await;
+        {
+            let session = run_control_session(&mut read_half, &mut write_half, &mut open_stream_rx);
+            tokio::pin!(session);
+            loop {
+                tokio::select! {
+                    () = &mut session => break,
+                    Some(conn) = authenticated_rx.recv() => {
+                        tokio::spawn(prove_control_conn(conn, proven_tx.clone()));
+                    }
+                    Some(conn) = proven_rx.recv() => {
+                        waiting.retain(|(_, _, name)| *name != conn.2);
+                        if conn.2 == peer_name {
+                            waiting.push_front(conn);
+                            break;
+                        }
+                        waiting.push_back(conn);
+                    }
+                }
+            }
+        }
         ctx.state.control.set_disconnected();
         println!(
             "ghostport: {}",
@@ -341,30 +377,71 @@ async fn run_control_accept_loop(
     }
 }
 
+/// Waits for a newly connected control session to send a valid message,
+/// answers it, then hands the session over. A handshake alone isn't
+/// proof of a live peer: `Noise_KK`'s first message can be recorded and
+/// replayed, and the responder finishes its side without hearing back.
+/// Only used while another session is active, so a replay can't
+/// displace a working one.
+async fn prove_control_conn(
+    mut conn: AuthenticatedControlConn,
+    proven_tx: mpsc::Sender<AuthenticatedControlConn>,
+) {
+    let first = tokio::time::timeout(
+        CONTROL_PROOF_TIMEOUT,
+        framing::recv_json::<ControlMessage>(&mut conn.0),
+    )
+    .await;
+    if !matches!(first, Ok(Ok(ControlMessage::Ping))) {
+        return;
+    }
+    if framing::send_json(&mut conn.0, &ControlMessage::Pong)
+        .await
+        .is_ok()
+    {
+        let _ = proven_tx.send(conn).await;
+    }
+}
+
+/// Runs one control session until it fails or goes silent for
+/// [`CONTROL_IDLE_TIMEOUT`]. Reading and writing are separate loops
+/// because `recv_json` can't be safely cancelled partway through a
+/// message, which a single `select!` over both would do.
 async fn run_control_session(
     read_half: &mut ReadHalf<NoiseStream<TcpStream>>,
     write_half: &mut WriteHalf<NoiseStream<TcpStream>>,
     open_stream_rx: &mut mpsc::Receiver<ControlMessage>,
 ) {
-    loop {
-        tokio::select! {
-            incoming = framing::recv_json::<ControlMessage>(read_half) => {
-                match incoming {
-                    Ok(ControlMessage::Ping) => {
-                        if framing::send_json(write_half, &ControlMessage::Pong).await.is_err() {
-                            return;
-                        }
-                    }
-                    Ok(_) => {} // Pong/OpenStream aren't expected from the client; ignore rather than error.
-                    Err(_) => return,
-                }
-            }
-            Some(msg) = open_stream_rx.recv() => {
-                if framing::send_json(write_half, &msg).await.is_err() {
-                    return;
-                }
+    let (ping_tx, mut ping_rx) = mpsc::channel::<()>(1);
+    let read = async {
+        while let Ok(Ok(msg)) = tokio::time::timeout(
+            CONTROL_IDLE_TIMEOUT,
+            framing::recv_json::<ControlMessage>(read_half),
+        )
+        .await
+        {
+            // Pong/OpenStream aren't expected from the client; ignore rather than error.
+            if matches!(msg, ControlMessage::Ping) {
+                // Full means a Pong is already on its way.
+                let _ = ping_tx.try_send(());
             }
         }
+    };
+    let write = async {
+        loop {
+            let msg = tokio::select! {
+                Some(()) = ping_rx.recv() => ControlMessage::Pong,
+                Some(msg) = open_stream_rx.recv() => msg,
+                else => return,
+            };
+            if framing::send_json(write_half, &msg).await.is_err() {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        () = read => {}
+        () = write => {}
     }
 }
 
@@ -508,7 +585,14 @@ async fn handle_data_connection(
             Ok(())
         }
         (LinkMode::Reverse, Some(stream_id)) => {
-            let Some(external_conn) = pending.lock().await.remove(&stream_id) else {
+            let claimed = {
+                let mut pending = pending.lock().await;
+                match pending.get(&stream_id) {
+                    Some((owner, _)) if *owner == link.id => pending.remove(&stream_id),
+                    _ => None,
+                }
+            };
+            let Some((_, external_conn)) = claimed else {
                 return Err(std::io::Error::other(format!(
                     "stream {stream_id} for link \"{}\" is unknown or already timed out",
                     link.id

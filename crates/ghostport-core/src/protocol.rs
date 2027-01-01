@@ -7,6 +7,12 @@
 //! bytes relayed directly via `tokio::io::copy_bidirectional`.
 
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+/// How long either side waits for the next control message before it
+/// treats the session as dead. Clients ping every 15s and servers
+/// answer each ping, so this is three missed rounds.
+pub(crate) const CONTROL_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Sent on the persistent control connection.
 #[derive(Debug, Serialize, Deserialize, Clone)]

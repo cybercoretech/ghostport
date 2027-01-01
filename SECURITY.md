@@ -42,6 +42,17 @@ What GhostPort's design actually defends against, and what it doesn't
   block every other connection (including the real peer's reconnect)
   for the length of the timeout.
 
+- **One peer using another peer's link.** A data tunnel may only name
+  links in its own peer's `links`, and since v0.1.3 a waiting
+  reverse-mode connection can only be claimed for the link it arrived
+  on. Before that, a pinned peer with a reverse link of its own could
+  claim another peer's waiting connection.
+- **A dead or replayed control session blocking the real peer.** Since
+  v0.1.3 a silent control session is dropped after 45s, and a
+  reconnecting peer replaces its own old session as soon as it sends a
+  valid message. A replayed handshake can't send one, so it can't
+  displace a working session.
+
 ### What's NOT defended (by design, or by necessity)
 
 - **A compromised private key file.** `identity.key` is locked to
@@ -56,12 +67,6 @@ What GhostPort's design actually defends against, and what it doesn't
   fingerprint for exactly this reason — verify it against the peer
   out-of-band (voice call, chat) before trusting a config, the same
   ritual as an SSH host key.
-- **Dead-peer / silently-half-open connections.** Ping/Pong exists to
-  keep NAT mappings alive on unpredictable WiFi, not as a full
-  liveness state machine — a read/write error is what actually
-  triggers reconnect. A connection that's open but unresponsive
-  without ever erroring won't be noticed. Documented, deliberate v1
-  tradeoff (see README's Known limitations), not planned to change.
 - **Peer revocation while running, and per-peer rate limiting.** A
   server can pin several peers (`peers` in its config), each restricted
   to its own `links` — but removing a peer only takes effect on the

@@ -6,7 +6,7 @@
 //! server's `OpenStream` signal, not accepted directly).
 
 use crate::config::{Config, LinkMode, Transport};
-use crate::protocol::{ControlMessage, StreamHello};
+use crate::protocol::{ControlMessage, StreamHello, CONTROL_IDLE_TIMEOUT};
 use crate::stats::SharedState;
 use crate::{framing, ipc, noise, relay, theme};
 use snowstorm::NoiseStream;
@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 
 /// Mirrors `server::HANDSHAKE_TIMEOUT` — a hung dial (e.g. a network
 /// intermediary that accepts the TCP connection but never completes the
@@ -171,11 +172,9 @@ async fn dial_data_tunnel_and_relay(
 /// Ping/Pong every 15s serves two purposes: keeps intermediate NAT
 /// mappings alive (many drop an idle TCP connection after a few minutes
 /// of silence — a real concern given this is designed to run over
-/// unpredictable consumer WiFi), and gives basic liveness visibility.
-/// It does *not* implement a deadline-based dead-peer eviction — a read
-/// or write error is what actually triggers a reconnect; a connection
-/// that's silently half-dead (open but unresponsive) without ever
-/// erroring is a known gap, not worth the added complexity for v1.
+/// unpredictable consumer WiFi), and detects a dead connection: if
+/// nothing arrives for [`CONTROL_IDLE_TIMEOUT`], the session is dropped
+/// and dialed again.
 async fn run_control_loop(ctx: Arc<Context>) {
     let server_control_addr = ctx
         .config
@@ -220,49 +219,74 @@ async fn run_control_loop(ctx: Arc<Context>) {
 }
 
 async fn connect_control(ctx: &Context, addr: &str) -> std::io::Result<NoiseStream<TcpStream>> {
-    let tcp = TcpStream::connect(addr).await?;
     let handshake =
         noise::initiator(&ctx.private_key, &ctx.peer_public_key).map_err(std::io::Error::other)?;
-    match tokio::time::timeout(HANDSHAKE_TIMEOUT, NoiseStream::handshake(tcp, handshake)).await {
-        Ok(result) => result.map_err(std::io::Error::other),
+    let connect = async {
+        let tcp = TcpStream::connect(addr).await?;
+        NoiseStream::handshake(tcp, handshake)
+            .await
+            .map_err(std::io::Error::other)
+    };
+    match tokio::time::timeout(HANDSHAKE_TIMEOUT, connect).await {
+        Ok(result) => result,
         Err(_) => Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
-            "handshake timed out",
+            "connecting timed out",
         )),
     }
 }
 
+/// Runs one control session until it fails or goes silent for
+/// [`CONTROL_IDLE_TIMEOUT`]. Reading and writing are separate loops
+/// because `recv_json` can't be safely cancelled partway through a
+/// message, which a single `select!` over both would do.
 async fn run_control_session(ctx: &Arc<Context>, noise_stream: &mut NoiseStream<TcpStream>) {
-    let mut ping_interval = tokio::time::interval(Duration::from_secs(15));
-    ping_interval.tick().await; // first tick fires immediately; consume it
-
-    loop {
-        tokio::select! {
-            _ = ping_interval.tick() => {
-                if framing::send_json(noise_stream, &ControlMessage::Ping).await.is_err() {
-                    return;
+    let (mut read_half, mut write_half) = tokio::io::split(noise_stream);
+    let (ping_tx, mut ping_rx) = mpsc::channel::<()>(1);
+    let read = async {
+        while let Ok(Ok(msg)) = tokio::time::timeout(
+            CONTROL_IDLE_TIMEOUT,
+            framing::recv_json::<ControlMessage>(&mut read_half),
+        )
+        .await
+        {
+            match msg {
+                ControlMessage::Pong => {}
+                ControlMessage::Ping => {
+                    // Full means a Pong is already on its way.
+                    let _ = ping_tx.try_send(());
                 }
-            }
-            incoming = framing::recv_json::<ControlMessage>(noise_stream) => {
-                match incoming {
-                    Ok(ControlMessage::Pong) => {}
-                    Ok(ControlMessage::Ping) => {
-                        if framing::send_json(noise_stream, &ControlMessage::Pong).await.is_err() {
-                            return;
-                        }
+                ControlMessage::OpenStream { link_id, stream_id } => {
+                    if !link_expects_reverse(&ctx.config, &link_id) {
+                        eprintln!("ghostport: {}", theme::warn(&format!("received OpenStream for unknown/non-reverse link \"{link_id}\", ignoring")));
+                        continue;
                     }
-                    Ok(ControlMessage::OpenStream { link_id, stream_id }) => {
-                        if !link_expects_reverse(&ctx.config, &link_id) {
-                            eprintln!("ghostport: {}", theme::warn(&format!("received OpenStream for unknown/non-reverse link \"{link_id}\", ignoring")));
-                            continue;
-                        }
-                        let ctx = ctx.clone();
-                        tokio::spawn(async move { handle_open_stream(ctx, link_id, stream_id).await; });
-                    }
-                    Err(_) => return,
+                    let ctx = ctx.clone();
+                    tokio::spawn(async move {
+                        handle_open_stream(ctx, link_id, stream_id).await;
+                    });
                 }
             }
         }
+    };
+    let write = async {
+        // The first tick fires at once, and that ping matters: it is
+        // what proves to the server that this session is live, so it can
+        // replace one left over from before a network change.
+        let mut ping_interval = tokio::time::interval(Duration::from_secs(15));
+        loop {
+            let msg = tokio::select! {
+                _ = ping_interval.tick() => ControlMessage::Ping,
+                Some(()) = ping_rx.recv() => ControlMessage::Pong,
+            };
+            if framing::send_json(&mut write_half, &msg).await.is_err() {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        () = read => {}
+        () = write => {}
     }
 }
 
