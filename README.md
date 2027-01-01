@@ -127,14 +127,10 @@ the single-peer case, just checked against a list. A client still pins
 exactly one server (`peer_public_key`, singular) — there's no ambiguity
 to resolve on the dialing side.
 
-Real constraint worth knowing: reverse-mode links are still bound by
-GhostPort's one-active-control-session-at-a-time design (unchanged by
-multi-peer support) — only whichever peer currently holds the control
-connection can be signaled to fulfill a reverse-mode request. Other
-peers' control connections wait, and retry about every 45s. Forward-
-mode links have no such constraint; each data tunnel authenticates and
-dials independently, so multiple peers can use their own forward links
-concurrently today.
+Each connected peer has its own control connection, so several machines
+can serve their reverse links at the same time. A reverse-mode request
+only goes to a peer whose `links` include it. If more than one connected
+peer has the same reverse link, either of them may get each request.
 
 ### Example config — client (laptop, roams networks)
 
@@ -388,10 +384,7 @@ src/tui/                    management console (ratatui): app.rs (state), ui.rs 
 - A server can pin several peers, but there's still no *revocation while
   running* — removing a `[[peers]]` entry only takes effect on the next
   restart, and no per-peer rate limiting beyond Phase 1's per-IP limiter
-  (shared across all peers on that server). Reverse-mode links are still
-  bound by the one-active-control-session-at-a-time design (see
-  "Multi-peer support" above) — not a limitation multi-peer support
-  introduced, just one it doesn't lift.
+  (shared across all peers on that server).
 - No persistent stream multiplexing — a burst of many simultaneous
   connections through one link means that many concurrent handshakes,
   not one shared pipe. Deliberate v1 tradeoff (see design decisions

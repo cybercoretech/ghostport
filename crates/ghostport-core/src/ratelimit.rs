@@ -36,6 +36,26 @@ const WINDOW: Duration = Duration::from_secs(60);
 pub struct HandshakeLimiter {
     concurrent: Arc<Semaphore>,
     per_ip: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+    /// How many live control sessions each address has.
+    vouched: std::sync::Mutex<HashMap<IpAddr, usize>>,
+}
+
+/// Raises one address's budget until dropped. See [`HandshakeLimiter::vouch`].
+pub struct Vouch {
+    limiter: Arc<HandshakeLimiter>,
+    ip: IpAddr,
+}
+
+impl Drop for Vouch {
+    fn drop(&mut self) {
+        let mut vouched = self.limiter.vouched();
+        if let Some(count) = vouched.get_mut(&self.ip) {
+            *count -= 1;
+            if *count == 0 {
+                vouched.remove(&self.ip);
+            }
+        }
+    }
 }
 
 impl HandshakeLimiter {
@@ -44,7 +64,28 @@ impl HandshakeLimiter {
         Arc::new(Self {
             concurrent: Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES)),
             per_ip: Mutex::new(HashMap::new()),
+            vouched: std::sync::Mutex::new(HashMap::new()),
         })
+    }
+
+    fn vouched(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, usize>> {
+        // Only ever holds plain counts, so a panic elsewhere can't leave
+        // it in a state worth refusing to use.
+        self.vouched
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Gives `ip` room for [`MAX_ATTEMPTS_PER_WINDOW`] more attempts
+    /// while a pinned peer has a live control session from it. Several
+    /// peers behind one router share an address, and their simultaneous
+    /// unfinished handshakes would otherwise look like a flood.
+    pub fn vouch(self: &Arc<Self>, ip: IpAddr) -> Vouch {
+        *self.vouched().entry(ip).or_default() += 1;
+        Vouch {
+            limiter: self.clone(),
+            ip,
+        }
     }
 
     /// Returns a permit if `ip` may attempt a handshake right now — both
@@ -57,6 +98,7 @@ impl HandshakeLimiter {
     /// *handshakes* specifically without also capping how many
     /// already-authenticated streams can be relayed at once.
     pub async fn try_acquire(&self, ip: IpAddr) -> Option<OwnedSemaphorePermit> {
+        let peers_here = self.vouched().get(&ip).copied().unwrap_or(0);
         {
             let mut per_ip = self.per_ip.lock().await;
             let attempts = per_ip.entry(ip).or_default();
@@ -64,7 +106,7 @@ impl HandshakeLimiter {
             while attempts.front().is_some_and(|t| *t < cutoff) {
                 attempts.pop_front();
             }
-            if attempts.len() >= MAX_ATTEMPTS_PER_WINDOW {
+            if attempts.len() >= MAX_ATTEMPTS_PER_WINDOW * (1 + peers_here) {
                 return None;
             }
             attempts.push_back(Instant::now());
@@ -171,6 +213,7 @@ mod tests {
             HandshakeLimiter {
                 concurrent: Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES)),
                 per_ip: Mutex::new(HashMap::new()),
+                vouched: std::sync::Mutex::new(HashMap::new()),
             }
         };
         let ip = test_ip();
@@ -195,6 +238,7 @@ mod tests {
         let limiter = HandshakeLimiter {
             concurrent: Arc::new(Semaphore::new(1)),
             per_ip: Mutex::new(HashMap::new()),
+            vouched: std::sync::Mutex::new(HashMap::new()),
         };
         let ip_a = test_ip();
         let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
@@ -211,5 +255,31 @@ mod tests {
             limiter.try_acquire(ip_b).await.is_some(),
             "releasing the held permit should free the global slot"
         );
+    }
+
+    #[tokio::test]
+    async fn each_connected_peer_raises_only_its_own_address_budget() {
+        let limiter = HandshakeLimiter::new();
+        let (home, stranger): (IpAddr, IpAddr) =
+            ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap());
+        let allowed = |ip: IpAddr| {
+            let limiter = limiter.clone();
+            async move {
+                let mut n = 0;
+                while limiter.try_acquire(ip).await.is_some() {
+                    n += 1;
+                }
+                n
+            }
+        };
+
+        let peers = (limiter.vouch(home), limiter.vouch(home));
+        assert_eq!(allowed(home).await, 3 * MAX_ATTEMPTS_PER_WINDOW);
+        assert_eq!(allowed(stranger).await, MAX_ATTEMPTS_PER_WINDOW);
+
+        // With both gone, what was already used counts against the normal budget.
+        drop(peers);
+        assert_eq!(allowed(home).await, 0);
+        assert!(limiter.vouched.lock().unwrap().is_empty());
     }
 }

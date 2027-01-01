@@ -19,6 +19,9 @@ schema change requires a new version. Example response:
   "control_connected_since_secs_ago": 120,
   "control_peer_addr": "192.0.2.10:9000",
   "control_peer_name": null,
+  "control_sessions": [
+    { "peer_name": null, "peer_addr": "192.0.2.10:9000", "connected_secs": 120 }
+  ],
   "links": [
     {
       "id": "holodrive",
@@ -31,6 +34,10 @@ schema change requires a new version. Example response:
   ]
 }
 ```
+
+`control_sessions` lists every live control connection, oldest first. A
+server has one per connected peer. The single `control_*` fields describe
+the newest one. It was added in v0.2.0, so treat it as optional.
 
 `control_peer_addr` is diagnostic data and can reveal a peer's address. Keep
 access to the socket owner-only. Integrations should expose status only to

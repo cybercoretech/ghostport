@@ -255,7 +255,15 @@ fn print_status(snapshot: &stats::StatusSnapshot) {
         "role: {purple}{}{r}   uptime: {cyan}{}s{r}   control channel: {control}",
         snapshot.role, snapshot.uptime_secs
     );
-    if snapshot.control_connected {
+    if snapshot.control_sessions.len() > 1 {
+        for s in &snapshot.control_sessions {
+            let name = s.peer_name.as_deref().unwrap_or("?");
+            println!(
+                "  peer: {name} {}  (connected {}s ago)",
+                s.peer_addr, s.connected_secs
+            );
+        }
+    } else if snapshot.control_connected {
         if let (Some(addr), Some(since)) = (
             &snapshot.control_peer_addr,
             snapshot.control_connected_since_secs_ago,

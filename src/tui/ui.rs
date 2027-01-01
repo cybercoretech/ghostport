@@ -437,7 +437,17 @@ fn draw_status(frame: &mut Frame, theme: &Theme, app: &App, area: Rect) {
         Span::styled("control ", Style::default().fg(theme.muted)),
         control,
     ];
-    if let (Some(addr), Some(since)) = (
+    if snap.control_sessions.len() > 1 {
+        let names: Vec<&str> = snap
+            .control_sessions
+            .iter()
+            .filter_map(|s| s.peer_name.as_deref())
+            .collect();
+        header.push(Span::styled(
+            format!("  ({})", names.join(", ")),
+            Style::default().fg(theme.muted),
+        ));
+    } else if let (Some(addr), Some(since)) = (
         &snap.control_peer_addr,
         snap.control_connected_since_secs_ago,
     ) {
